@@ -1,0 +1,2946 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>チュロスを油に描く</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #3a2314;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // =========================================================
+  // 定数・ゲーム仕様設定
+  // =========================================================
+  const MAX_FRYING = 6;        // 同時に揚げられるのは6本まで
+  const LANTERN_COUNT = 12;    // 屋台の提灯は10個以上（12個）
+  const MIN_SUGAR_GRAINS = 58; // 飾りの砂糖粒は50粒以上（58〜94粒）
+
+  // 生地の粉 最大7色
+  // 最初から3色ははっきり見える色丸で解放済み。以降、完成3本ごとに1色ずつ解放（3本→6本→9本→12本）
+  const POWDERS = [
+    { id: 0, rgb: [255, 246, 205], bag: '#FFF7D6', rim: '#D9A438', dot: '#FFE47A', unlockAt: 0 },  // プレーンカスタード
+    { id: 1, rgb: [255, 170, 198], bag: '#FFD9E6', rim: '#E05A88', dot: '#FF7EA8', unlockAt: 0 },  // いちごピンク
+    { id: 2, rgb: [164, 228, 134], bag: '#DCF7CE', rim: '#58A832', dot: '#82D955', unlockAt: 0 },  // 抹茶グリーン
+    { id: 3, rgb: [255, 214, 92],  bag: '#FFF0B3', rim: '#DF9808', dot: '#FFC928', unlockAt: 3 },  // バナナイエロー（3本完成で解放）
+    { id: 4, rgb: [146, 218, 255], bag: '#D6F2FF', rim: '#3292D6', dot: '#5CC2FF', unlockAt: 6 },  // そらいろラムネ（6本完成で解放）
+    { id: 5, rgb: [208, 168, 252], bag: '#EDE0FF', rim: '#864ED1', dot: '#B684FF', unlockAt: 9 },  // 紫いも（9本完成で解放）
+    { id: 6, rgb: [206, 154, 114], bag: '#EFE0D3', rim: '#8A5229', dot: '#BA7D4E', unlockAt: 12 }  // ココア（12本完成で解放）
+  ];
+
+  // 口金サイズ（細いほど速く揚がり、太いほどゆっくり揚がる）
+  const NOZZLE_SIZES = [
+    { radius: 7.2,  labelScale: 0.70 }, // 細
+    { radius: 11.2, labelScale: 1.00 }, // 中
+    { radius: 15.8, labelScale: 1.32 }  // 太
+  ];
+
+  // =========================================================
+  // WebAudio 手続き合成サウンドエンジン
+  // =========================================================
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.noiseBuffer = null;
+      this.fryGain = null;
+      this.squeezeGain = null;
+      this.squeezeFilter = null;
+      this.squeezeOsc = null;
+      this.squeezeOscGain = null;
+      this.ready = false;
+      this.lastPopTime = 0;
+      this.lastSugarSound = 0;
+    }
+
+    init() {
+      if (this.ready) {
+        if (this.ctx && this.ctx.state === 'suspended') {
+          this.ctx.resume();
+        }
+        return;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      this.ctx = new AudioCtx();
+
+      const sr = this.ctx.sampleRate;
+      const len = sr * 2;
+      this.noiseBuffer = this.ctx.createBuffer(1, len, sr);
+      const data = this.noiseBuffer.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.99765 * b0 + white * 0.0990460;
+        b1 = 0.96300 * b1 + white * 0.2965164;
+        b2 = 0.57000 * b2 + white * 0.5526913;
+        data[i] = (b0 + b1 + b2 + white * 0.1848) * 0.22;
+      }
+
+      // 常時揚がるジュワジュワ音ループ
+      const frySrc = this.ctx.createBufferSource();
+      frySrc.buffer = this.noiseBuffer;
+      frySrc.loop = true;
+      const fryBand = this.ctx.createBiquadFilter();
+      fryBand.type = 'bandpass';
+      fryBand.frequency.value = 1550;
+      fryBand.Q.value = 0.85;
+      const fryHigh = this.ctx.createBiquadFilter();
+      fryHigh.type = 'highshelf';
+      fryHigh.frequency.value = 3200;
+      fryHigh.gain.value = 6;
+      this.fryGain = this.ctx.createGain();
+      this.fryGain.gain.value = 0.004;
+      frySrc.connect(fryBand);
+      fryBand.connect(fryHigh);
+      fryHigh.connect(this.fryGain);
+      this.fryGain.connect(this.ctx.destination);
+      frySrc.start();
+
+      // 絞り袋で描くときの連続音
+      const sqSrc = this.ctx.createBufferSource();
+      sqSrc.buffer = this.noiseBuffer;
+      sqSrc.loop = true;
+      this.squeezeFilter = this.ctx.createBiquadFilter();
+      this.squeezeFilter.type = 'lowpass';
+      this.squeezeFilter.frequency.value = 520;
+      this.squeezeGain = this.ctx.createGain();
+      this.squeezeGain.gain.value = 0;
+      sqSrc.connect(this.squeezeFilter);
+      this.squeezeFilter.connect(this.squeezeGain);
+      this.squeezeGain.connect(this.ctx.destination);
+      sqSrc.start();
+
+      this.squeezeOsc = this.ctx.createOscillator();
+      this.squeezeOsc.type = 'sine';
+      this.squeezeOsc.frequency.value = 195;
+      this.squeezeOscGain = this.ctx.createGain();
+      this.squeezeOscGain.gain.value = 0;
+      this.squeezeOsc.connect(this.squeezeOscGain);
+      this.squeezeOscGain.connect(this.ctx.destination);
+      this.squeezeOsc.start();
+
+      this.ready = true;
+    }
+
+    setSqueeze(speed, radiusRatio) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const active = Math.min(1, Math.max(0.18, speed / 12));
+      const gainVal = active * 0.15;
+      const pitch = 235 - radiusRatio * 68 + active * 95;
+      this.squeezeGain.gain.setTargetAtTime(gainVal, now, 0.03);
+      this.squeezeFilter.frequency.setTargetAtTime(360 + active * 680, now, 0.04);
+      this.squeezeOsc.frequency.setTargetAtTime(pitch, now, 0.04);
+      this.squeezeOscGain.gain.setTargetAtTime(active * 0.06, now, 0.03);
+    }
+
+    stopSqueeze() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      this.squeezeGain.gain.setTargetAtTime(0, now, 0.03);
+      this.squeezeOscGain.gain.setTargetAtTime(0, now, 0.03);
+    }
+
+    updateFrying(count, dt) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const target = count === 0 ? 0.005 : Math.min(0.24, 0.055 + count * 0.032);
+      this.fryGain.gain.setTargetAtTime(target, now, 0.12);
+
+      const rate = count === 0 ? 1.8 : 9 + count * 4;
+      if (Math.random() < rate * dt && now - this.lastPopTime > 0.045) {
+        this.lastPopTime = now;
+        this.playBubblePop(count > 0);
+      }
+    }
+
+    playBubblePop(isFrying) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      const base = isFrying ? (500 + Math.random() * 1400) : (220 + Math.random() * 180);
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.45, now + 0.035);
+      const vol = isFrying ? (0.015 + Math.random() * 0.025) : 0.012;
+      g.gain.setValueAtTime(vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.045);
+    }
+
+    playSplash() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.setValueAtTime(900, now);
+      f.frequency.exponentialRampToValueAtTime(2200, now + 0.18);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.22, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      src.connect(f);
+      f.connect(g);
+      g.connect(this.ctx.destination);
+      src.start(now, Math.random(), 0.26);
+
+      const osc = this.ctx.createOscillator();
+      const og = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(280, now);
+      osc.frequency.exponentialRampToValueAtTime(140, now + 0.11);
+      og.gain.setValueAtTime(0.12, now);
+      og.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(og);
+      og.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.13);
+    }
+
+    playFlip() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(290, now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.09);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.13);
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.value = 1800;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.12, now + 0.04);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      src.connect(f);
+      f.connect(ng);
+      ng.connect(this.ctx.destination);
+      src.start(now + 0.04, Math.random(), 0.14);
+    }
+
+    playRackPlace(goodColor) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const notes = goodColor ? [587.33, 880] : [440, 554.37];
+      notes.forEach((freq, idx) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.055);
+        g.gain.setValueAtTime(0.13, now + idx * 0.055);
+        g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.16);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now + idx * 0.055);
+        osc.stop(now + idx * 0.055 + 0.17);
+      });
+    }
+
+    playSugarShara() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastSugarSound < 0.042) return;
+      this.lastSugarSound = now;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'highpass';
+      f.frequency.value = 4200;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.11, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      src.connect(f);
+      f.connect(g);
+      g.connect(this.ctx.destination);
+      src.start(now, Math.random(), 0.08);
+
+      const scale = [1567.98, 1760.0, 2093.0, 2349.32, 2637.02, 3135.96];
+      const freq = scale[Math.floor(Math.random() * scale.length)];
+      const osc = this.ctx.createOscillator();
+      const og = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      og.gain.setValueAtTime(0.055, now);
+      og.gain.exponentialRampToValueAtTime(0.0008, now + 0.09);
+      osc.connect(og);
+      og.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.095);
+    }
+
+    playSelect(pitchMul = 1) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(480 * pitchMul, now);
+      osc.frequency.exponentialRampToValueAtTime(720 * pitchMul, now + 0.07);
+      g.gain.setValueAtTime(0.12, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.1);
+    }
+
+    playComplete(isGreat) {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const notes = isGreat ? [523.25, 659.25, 783.99, 1046.5] : [523.25, 659.25, 783.99];
+      notes.forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f, now + i * 0.075);
+        g.gain.setValueAtTime(0.14, now + i * 0.075);
+        g.gain.exponentialRampToValueAtTime(0.001, now + i * 0.075 + 0.28);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now + i * 0.075);
+        osc.stop(now + i * 0.075 + 0.3);
+      });
+    }
+
+    playUnlockAndStageAdvance() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const notes = [523.25, 659.25, 783.99, 987.77, 1174.66, 1567.98];
+      notes.forEach((f, i) => {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, now + i * 0.075);
+        g.gain.setValueAtTime(0.17, now + i * 0.075);
+        g.gain.exponentialRampToValueAtTime(0.001, now + i * 0.075 + 0.42);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(now + i * 0.075);
+        osc.stop(now + i * 0.075 + 0.45);
+      });
+    }
+
+    playBurn() {
+      if (!this.ready) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = 340;
+      osc.frequency.setValueAtTime(165, now);
+      osc.frequency.exponentialRampToValueAtTime(68, now + 0.32);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+      osc.connect(f);
+      f.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.36);
+    }
+  }
+
+  const sound = new SoundEngine();
+
+  // =========================================================
+  // レイアウト＆ワールド状態
+  // =========================================================
+  let W = 1180, H = 820, DPR = 1, UI_SCALE = 1;
+  const layout = {
+    potX: 0, potY: 0, potOuterR: 0, potInnerR: 0,
+    powderShelf: { x: 0, y: 0, w: 0, h: 0 },
+    bags: [],
+    nozzles: [],
+    bagStand: { x: 0, y: 0, r: 0 },
+    rack: { x: 0, y: 0, w: 0, h: 0 },
+    sugarDish: { x: 0, y: 0, r: 0 },
+    collectionShelf: { x: 0, y: 0, w: 0, h: 0, plates: [] },
+    burnTray: { x: 0, y: 0, r: 0 },
+    lanterns: []
+  };
+
+  let worldTime = 0;
+  let idleTime = 0;
+
+  // 完成3本ごとに空と提灯の明かりが1段進む（0:昼 → 1:夕方 → 2:夜の屋台 → 3本ごとに循環）
+  let timeStage = 0;     // 離散目標段階（Math.floor(completedChurros.length / 3)）
+  let timeStageLerp = 0; // 滑らかな色補間用
+
+  let selectedColor = 0;
+  let selectedNozzle = 1; // 0:細, 1:中, 2:太
+  let unlockedCount = 3;  // 最初は3色解放。完成3本ごとに1色ずつ増え最大7色
+
+  const fryingChurros = [];     // 鍋の中（最大6本）
+  const rackChurros = [];       // 油切り網の上
+  let sugarDishChurro = null;   // 砂糖皿の上で転がし中のチュロス
+  const completedChurros = [];  // 完成皿に並ぶコレクション（描いた形そのまま）
+  const burntStars = [];        // 焦がした本数の黒い星
+
+  let sugarPileLevel = 0;       // 皿に溜まるキラキラ砂糖の蓄積量
+  const dishSugarCrystals = []; // 砂糖皿に常駐＆蓄積するキラキラ粒
+
+  // 環境エフェクト（放置しても動き続ける）
+  const oilBubbles = [];
+  const oilRipples = [];
+  const steams = [];
+  const particles = [];
+  const clouds = [
+    { x: 0.15, y: 0.048, s: 1.0, v: 0.008 },
+    { x: 0.52, y: 0.034, s: 0.85, v: 0.006 },
+    { x: 0.83, y: 0.055, s: 1.1, v: 0.007 }
+  ];
+  const nightStars = Array.from({ length: 32 }, (_, i) => ({
+    x: (i * 0.37 + 0.07) % 1,
+    y: 0.012 + ((i * 0.23) % 0.095),
+    phase: i * 1.3,
+    size: 1.6 + (i % 3)
+  }));
+
+  function initDishSugar() {
+    dishSugarCrystals.length = 0;
+    for (let i = 0; i < 110; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const d = Math.sqrt(Math.random()) * 0.82;
+      dishSugarCrystals.push({
+        ax: Math.cos(a) * d,
+        ay: Math.sin(a) * d,
+        size: 1.8 + Math.random() * 2.6,
+        twinkle: Math.random() * Math.PI * 2,
+        hue: Math.random() < 0.25 ? (Math.random() * 360) : -1
+      });
+    }
+  }
+  initDishSugar();
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    UI_SCALE = Math.min(W / 1180, H / 820);
+
+    // ---------------------------------------------------------
+    // 鍋の配置：画面幅の60.5%以上の巨大サイズを保ちつつ、
+    // 下側の横一列の粉袋棚と重ならないよう少し上寄りに配置
+    // ---------------------------------------------------------
+    layout.potOuterR = Math.max(W * 0.305, Math.min(W * 0.325, H * 0.395));
+    layout.potInnerR = layout.potOuterR * 0.855;
+    layout.potX = W * 0.375;
+    layout.potY = H * 0.455;
+
+    // 鍋の下端が下部の粉袋棚に被らないよう自動調整
+    const maxPotBottom = H * 0.838;
+    if (layout.potY + layout.potOuterR > maxPotBottom) {
+      layout.potY = maxPotBottom - layout.potOuterR;
+    }
+
+    // ---------------------------------------------------------
+    // 修正2：7色の粉の袋を「鍋の外の下の木の台の上に横一列」で配置
+    // 見切れゼロ・鍋との重なりゼロ・最初から3色はくっきり色丸表示
+    // ---------------------------------------------------------
+    const shelfMarginX = W * 0.022;
+    const shelfY = H * 0.852;
+    const shelfH = H * 0.132;
+    const shelfW = W * 0.655;
+    layout.powderShelf = {
+      x: shelfMarginX,
+      y: shelfY,
+      w: shelfW,
+      h: shelfH
+    };
+
+    layout.bags = [];
+    const bagSlotW = (shelfW - W * 0.155) / 7;
+    const bagR = Math.min(bagSlotW * 0.40, shelfH * 0.37);
+    const bagStartX = shelfMarginX + W * 0.02 + bagSlotW * 0.5;
+    const bagCenterY = shelfY + shelfH * 0.52;
+
+    for (let i = 0; i < 7; i++) {
+      layout.bags.push({
+        x: bagStartX + i * bagSlotW,
+        y: bagCenterY,
+        r: bagR,
+        wobble: i * 0.85,
+        jump: 0,
+        shake: 0
+      });
+    }
+
+    // 粉袋の横（同じ下の台の上の右端）に太さ切替口金3つ（細・中・太）を横並び配置
+    layout.nozzles = [];
+    const nozR = Math.min(W * 0.019, shelfH * 0.27);
+    const nozStartX = shelfMarginX + shelfW - W * 0.118;
+    for (let i = 0; i < 3; i++) {
+      layout.nozzles.push({
+        x: nozStartX + i * (nozR * 2.35),
+        y: bagCenterY,
+        r: nozR
+      });
+    }
+
+    // ---------------------------------------------------------
+    // 修正3：左上に「大きくて不透明な絞り袋スタンド（描く道具の定位置）」を配置
+    // 鍋の外・左上の見やすい位置で、常時先端から生地がぷっくり覗く
+    // ---------------------------------------------------------
+    layout.bagStand = {
+      x: Math.max(W * 0.068, (layout.potX - layout.potOuterR) * 0.56),
+      y: H * 0.255,
+      r: Math.min(W * 0.048, H * 0.068)
+    };
+
+    // 焦がした黒い星の小皿（左下の鍋脇・粉棚の上の空きスペース）
+    layout.burnTray = {
+      x: Math.max(W * 0.055, layout.potX - layout.potOuterR * 0.88),
+      y: H * 0.765,
+      r: Math.min(W, H) * 0.036
+    };
+
+    // ---------------------------------------------------------
+    // 右側エリア（鍋の外縁の右側〜画面右端）
+    // ---------------------------------------------------------
+    const rightStart = layout.potX + layout.potOuterR + W * 0.022;
+    const rightWidth = Math.max(W * 0.24, W - rightStart - W * 0.020);
+
+    // 右上：油切り網
+    layout.rack = {
+      x: rightStart,
+      y: H * 0.145,
+      w: rightWidth,
+      h: H * 0.215
+    };
+
+    // 右中：キラキラ砂糖皿
+    const dishR = Math.min(rightWidth * 0.41, H * 0.128);
+    layout.sugarDish = {
+      x: rightStart + rightWidth * 0.50,
+      y: H * 0.515,
+      r: dishR
+    };
+
+    // ---------------------------------------------------------
+    // 修正1：右下は大きな白い空きパネルを廃止し、
+    // 「コンパクトな木の二段台の上に丸い小皿が6枚並ぶ形」に変更（面積約7%程度）
+    // ---------------------------------------------------------
+    const cShelfW = rightWidth * 0.96;
+    const cShelfH = H * 0.245;
+    const cShelfX = rightStart + (rightWidth - cShelfW) * 0.5;
+    const cShelfY = H * 0.725;
+    const cols = 3;
+    const rows = 2;
+    const plates = [];
+    const cellW = (cShelfW - 16) / cols;
+    const cellH = (cShelfH - 18) / rows;
+    const plateR = Math.min(cellW, cellH) * 0.43;
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        plates.push({
+          x: cShelfX + 8 + cellW * (c + 0.5),
+          y: cShelfY + 9 + cellH * (r + 0.5),
+          r: plateR
+        });
+      }
+    }
+    layout.collectionShelf = {
+      x: cShelfX,
+      y: cShelfY,
+      w: cShelfW,
+      h: cShelfH,
+      plates
+    };
+
+    // 屋台の提灯 12個（上部の軒先に吊るす）
+    layout.lanterns = [];
+    for (let i = 0; i < LANTERN_COUNT; i++) {
+      const t = (i + 0.5) / LANTERN_COUNT;
+      const lx = W * (0.03 + t * 0.94);
+      const sag = Math.sin(t * Math.PI) * (H * 0.024);
+      layout.lanterns.push({
+        x: lx,
+        y: H * 0.02 + sag,
+        len: H * 0.046 + (i % 2) * (H * 0.01),
+        phase: i * 0.75,
+        colorType: i % 3
+      });
+    }
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================
+  // ユーティリティ・色計算・曲線忠実保持ジオメトリ
+  // =========================================================
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function lerpRGB(c1, c2, t) {
+    const k = clamp(t, 0, 1);
+    return [
+      Math.round(lerp(c1[0], c2[0], k)),
+      Math.round(lerp(c1[1], c2[1], k)),
+      Math.round(lerp(c1[2], c2[2], k))
+    ];
+  }
+
+  function rgbStr(c, alpha = 1) {
+    return alpha >= 1
+      ? `rgb(${c[0]},${c[1]},${c[2]})`
+      : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+
+  // 生地の色づき5段階（0:白 → 1:薄い黄色 → 2:きつね色 → 3:濃い茶色 → 4:焦げの煙）
+  function getCookStage(cook) {
+    if (cook < 0.22) return 0;
+    if (cook < 0.45) return 1;
+    if (cook < 0.76) return 2;
+    if (cook < 1.00) return 3;
+    return 4;
+  }
+
+  function getCookRGB(powderId, cook) {
+    const base = POWDERS[powderId].rgb;
+    const paleYellow = lerpRGB(base, [255, 232, 150], 0.58);
+    const golden = lerpRGB(base, [216, 134, 38], 0.78);
+    const darkBrown = lerpRGB(base, [108, 54, 18], 0.88);
+    const burnt = [38, 30, 28];
+
+    if (cook < 0.22) {
+      return lerpRGB(base, paleYellow, cook / 0.22);
+    } else if (cook < 0.45) {
+      return lerpRGB(paleYellow, golden, (cook - 0.22) / 0.23 * 0.55);
+    } else if (cook < 0.76) {
+      return lerpRGB(lerpRGB(paleYellow, golden, 0.55), golden, (cook - 0.45) / 0.31);
+    } else if (cook < 1.00) {
+      return lerpRGB(golden, darkBrown, (cook - 0.76) / 0.24);
+    } else {
+      return lerpRGB(darkBrown, burnt, clamp((cook - 1.0) / 0.22, 0, 1));
+    }
+  }
+
+  // 修正3：描いたハート・星・渦・波の曲がりや鋭角をそのまま忠実に保つジオメトリ生成
+  // 過剰な平滑化（移動平均による丸め・直線化）を行わず、細かい4px間隔で正確に形状を保持する
+  function buildFaithfulChurroGeometry(rawPoints) {
+    if (rawPoints.length < 2) return null;
+
+    // 細かい4pxステップで描いた軌跡をそのまま忠実にリサンプリング
+    const step = 4.0;
+    const resampled = [{ x: rawPoints[0].x, y: rawPoints[0].y, r: rawPoints[0].r }];
+    let acc = 0;
+    for (let i = 1; i < rawPoints.length; i++) {
+      const p0 = rawPoints[i - 1];
+      const p1 = rawPoints[i];
+      const dx = p1.x - p0.x;
+      const dy = p1.y - p0.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 0.4) continue;
+      let dist = step - acc;
+      while (dist <= d) {
+        const t = dist / d;
+        resampled.push({
+          x: lerp(p0.x, p1.x, t),
+          y: lerp(p0.y, p1.y, t),
+          r: lerp(p0.r, p1.r, t)
+        });
+        dist += step;
+      }
+      acc = d - (dist - step);
+    }
+    const last = rawPoints[rawPoints.length - 1];
+    const tail = resampled[resampled.length - 1];
+    if (Math.hypot(last.x - tail.x, last.y - tail.y) > 1.2) {
+      resampled.push({ x: last.x, y: last.y, r: last.r });
+    }
+    if (resampled.length < 4) return null;
+
+    // 手ブレの微小ノイズだけを0.08だけ抑え、ハートのくぼみや渦の巻き・星の角は100%残す
+    const preserved = resampled.map((p, i, arr) => {
+      if (i === 0 || i === arr.length - 1) return { ...p };
+      const prev = arr[i - 1];
+      const next = arr[i + 1];
+      // 折れ角が急な頂点（ハートの谷・星の頂点）は一切丸めない
+      const v1x = p.x - prev.x, v1y = p.y - prev.y;
+      const v2x = next.x - p.x, v2y = next.y - p.y;
+      const l1 = Math.hypot(v1x, v1y) || 1;
+      const l2 = Math.hypot(v2x, v2y) || 1;
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      if (dot < 0.75) {
+        return { ...p };
+      }
+      return {
+        x: prev.x * 0.08 + p.x * 0.84 + next.x * 0.08,
+        y: prev.y * 0.08 + p.y * 0.84 + next.y * 0.08,
+        r: prev.r * 0.20 + p.r * 0.60 + next.r * 0.20
+      };
+    });
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let sumR = 0, length = 0;
+    for (let i = 0; i < preserved.length; i++) {
+      const p = preserved[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+      sumR += p.r;
+      if (i > 0) {
+        length += Math.hypot(p.x - preserved[i - 1].x, p.y - preserved[i - 1].y);
+      }
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const avgR = sumR / preserved.length;
+
+    const relPoints = preserved.map((p, i, arr) => {
+      const pPrev = arr[Math.max(0, i - 1)];
+      const pNext = arr[Math.min(arr.length - 1, i + 1)];
+      let tx = pNext.x - pPrev.x;
+      let ty = pNext.y - pPrev.y;
+      const len = Math.hypot(tx, ty) || 1;
+      tx /= len;
+      ty /= len;
+      return {
+        x: p.x - cx,
+        y: p.y - cy,
+        r: p.r,
+        nx: -ty,
+        ny: tx
+      };
+    });
+
+    return {
+      cx,
+      cy,
+      avgR,
+      length,
+      spanW: Math.max(28, (maxX - minX) + avgR * 2.4),
+      spanH: Math.max(28, (maxY - minY) + avgR * 2.4),
+      relPoints
+    };
+  }
+
+  // 星口金の断面ギザギザ描画
+  function drawStarCap(x, y, radius, fillStyle, strokeStyle, rot = 0) {
+    const spikes = 7;
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const a = rot + (i * Math.PI) / spikes;
+      const r = i % 2 === 0 ? radius * 1.05 : radius * 0.64;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+    if (strokeStyle) {
+      ctx.lineWidth = Math.max(1, radius * 0.15);
+      ctx.strokeStyle = strokeStyle;
+      ctx.stroke();
+    }
+  }
+
+  // =========================================================
+  // 溝のあるチュロス本体の描画（ハートや渦の形そのまま）
+  // =========================================================
+  function drawChurro(churro, opts = {}) {
+    const pts = churro.relPoints;
+    if (!pts || pts.length < 2) return;
+
+    const x = opts.x !== undefined ? opts.x : churro.x;
+    const y = opts.y !== undefined ? opts.y : churro.y;
+    const scale = opts.scale !== undefined ? opts.scale : 1;
+    // ひっくり返す瞬間の一瞬のアニメーションのみ横幅変化し、通常時は完全1:1で描いた形を保つ
+    const flipSquash = churro.flipAnim > 0 ? (0.35 + 0.65 * Math.abs(Math.cos(churro.flipAnim * Math.PI))) : 1;
+
+    const visibleCook = churro.flipped ? churro.cookB : churro.cookA;
+    const hiddenCook = churro.flipped ? churro.cookA : churro.cookB;
+
+    const mainRGB = getCookRGB(churro.powderId, visibleCook);
+    const edgeRGB = getCookRGB(churro.powderId, Math.max(visibleCook + 0.14, hiddenCook * 0.85));
+    const grooveDark = lerpRGB(mainRGB, [65, 30, 10], 0.38);
+    const ridgeLight = lerpRGB(mainRGB, [255, 250, 225], churro.drained ? 0.44 : 0.30);
+
+    const avgR = churro.avgR;
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale * flipSquash, scale);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // 1. 影
+    if (!opts.noShadow) {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const px = pts[i].x + 3;
+        const py = pts[i].y + 5;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = opts.inOil ? 'rgba(95, 45, 0, 0.28)' : 'rgba(40, 20, 5, 0.26)';
+      ctx.lineWidth = avgR * 2.15;
+      ctx.stroke();
+    }
+
+    // 2. 外側エッジ
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      if (i === 0) ctx.moveTo(pts[i].x, pts[i].y);
+      else ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.strokeStyle = rgbStr(edgeRGB);
+    ctx.lineWidth = avgR * 2.08;
+    ctx.stroke();
+
+    // 3. ベース生地色
+    ctx.strokeStyle = rgbStr(mainRGB);
+    ctx.lineWidth = avgR * 1.76;
+    ctx.stroke();
+
+    // 4. 星型口金の縦の溝（谷2本＋山のハイライト稜線3本）
+    // 急カーブで法線が暴れないようオフセット距離を制限
+    const grooveOffsets = [-0.40, 0.40];
+    for (const off of grooveOffsets) {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const ox = p.x + p.nx * (avgR * off);
+        const oy = p.y + p.ny * (avgR * off);
+        if (i === 0) ctx.moveTo(ox, oy);
+        else ctx.lineTo(ox, oy);
+      }
+      ctx.strokeStyle = rgbStr(grooveDark, 0.74);
+      ctx.lineWidth = Math.max(1.4, avgR * 0.25);
+      ctx.stroke();
+    }
+
+    const ridgeOffsets = [-0.64, 0.0, 0.64];
+    for (const off of ridgeOffsets) {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const ox = p.x + p.nx * (avgR * off);
+        const oy = p.y + p.ny * (avgR * off);
+        if (i === 0) ctx.moveTo(ox, oy);
+        else ctx.lineTo(ox, oy);
+      }
+      ctx.strokeStyle = rgbStr(ridgeLight, 0.86);
+      ctx.lineWidth = Math.max(1.2, avgR * 0.21);
+      ctx.stroke();
+    }
+
+    // 5. 両端の星型断面キャップ
+    const pStart = pts[0];
+    const pEnd = pts[pts.length - 1];
+    drawStarCap(pStart.x, pStart.y, avgR * 0.88, rgbStr(ridgeLight), rgbStr(grooveDark, 0.6), 0.2);
+    drawStarCap(pEnd.x, pEnd.y, avgR * 0.88, rgbStr(ridgeLight), rgbStr(grooveDark, 0.6), 0.7);
+
+    // 6. まぶされた砂糖粒（50粒以上キラキラ付着！）
+    if (churro.sugarGrains && churro.sugarGrains.length > 0) {
+      for (let i = 0; i < churro.sugarGrains.length; i++) {
+        const g = churro.sugarGrains[i];
+        const twinkle = 0.72 + 0.28 * Math.sin(worldTime * 6 + g.phase);
+        if (g.star) {
+          ctx.fillStyle = `rgba(255, 255, 235, ${twinkle})`;
+          const sr = g.size * 1.45;
+          ctx.beginPath();
+          ctx.moveTo(g.x, g.y - sr);
+          ctx.lineTo(g.x + sr * 0.32, g.y - sr * 0.32);
+          ctx.lineTo(g.x + sr, g.y);
+          ctx.lineTo(g.x + sr * 0.32, g.y + sr * 0.32);
+          ctx.lineTo(g.x, g.y + sr);
+          ctx.lineTo(g.x - sr * 0.32, g.y + sr * 0.32);
+          ctx.lineTo(g.x - sr, g.y);
+          ctx.lineTo(g.x - sr * 0.32, g.y - sr * 0.32);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.fillStyle = g.pastel
+            ? `hsla(${g.hue}, 90%, 85%, ${twinkle})`
+            : `rgba(255, 255, 255, ${twinkle})`;
+          ctx.fillRect(g.x - g.size * 0.5, g.y - g.size * 0.5, g.size, g.size);
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ドラッグ描画中の生の生地ライン描画（溝の筋もリアルタイムに見える）
+  function drawLiveDrawingPath(rawPts, powderId) {
+    if (rawPts.length < 2) return;
+    const baseRGB = POWDERS[powderId].rgb;
+    const shadowRGB = lerpRGB(baseRGB, [110, 75, 35], 0.42);
+    const lightRGB = lerpRGB(baseRGB, [255, 255, 255], 0.62);
+    const r = rawPts[0].r;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    ctx.beginPath();
+    for (let i = 0; i < rawPts.length; i++) {
+      if (i === 0) ctx.moveTo(rawPts[i].x, rawPts[i].y);
+      else ctx.lineTo(rawPts[i].x, rawPts[i].y);
+    }
+    ctx.strokeStyle = rgbStr(shadowRGB);
+    ctx.lineWidth = r * 2.12;
+    ctx.stroke();
+
+    ctx.strokeStyle = rgbStr(baseRGB);
+    ctx.lineWidth = r * 1.76;
+    ctx.stroke();
+
+    ctx.strokeStyle = rgbStr(lightRGB, 0.92);
+    ctx.lineWidth = r * 0.52;
+    ctx.stroke();
+
+    const first = rawPts[0];
+    const last = rawPts[rawPts.length - 1];
+    drawStarCap(first.x, first.y, r * 0.90, rgbStr(lightRGB), rgbStr(shadowRGB, 0.55), 0);
+    drawStarCap(last.x, last.y, r * 0.90, rgbStr(baseRGB), rgbStr(shadowRGB, 0.55), 0.4);
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 修正3：大きく完全不透明（alpha=1.0）な絞り袋の描画
+  // 先端の星口金から生地がムニュッと出ている様子を明確に描く
+  // =========================================================
+  function drawPipingBag(tipX, tipY, powderId, nozzleIdx, opts = {}) {
+    const p = POWDERS[powderId];
+    const angle = opts.angle !== undefined ? opts.angle : -0.72;
+    const scaleMul = opts.scaleMul !== undefined ? opts.scaleMul : 1.48;
+    const s = UI_SCALE * scaleMul;
+    const nozScale = NOZZLE_SIZES[nozzleIdx].labelScale;
+    const isSqueezing = !!opts.squeezing;
+    const pulse = opts.pulse || 0;
+
+    const baseRGB = p.rgb;
+    const doughShadow = lerpRGB(baseRGB, [120, 80, 35], 0.38);
+    const doughLight = lerpRGB(baseRGB, [255, 255, 255], 0.55);
+
+    ctx.save();
+    ctx.globalAlpha = 1.0; // 半透明禁止・完全不透明でくっきり描画
+    ctx.translate(tipX, tipY);
+    ctx.rotate(angle);
+
+    // 1. 袋の落ち影
+    ctx.fillStyle = 'rgba(20, 10, 4, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(68 * s, 12 * s, 64 * s, 26 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. 先端からムニュッと押し出されている星型断面の生生地ストリーム！
+    const extrudeLen = isSqueezing
+      ? (18 + Math.sin(pulse * 1.4) * 4) * s
+      : (13 + Math.sin(worldTime * 3.2) * 2.5) * s;
+    const doughR = (7.5 * nozScale) * s;
+
+    // 押し出された生地のリボン本体（先端のマイナスX方向へぷっくり伸びる）
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(4 * s, 0);
+    ctx.quadraticCurveTo(-extrudeLen * 0.55, 1.5 * s, -extrudeLen, isSqueezing ? 0 : 3.5 * s);
+    ctx.strokeStyle = rgbStr(doughShadow);
+    ctx.lineWidth = doughR * 2.15;
+    ctx.stroke();
+
+    ctx.strokeStyle = rgbStr(baseRGB);
+    ctx.lineWidth = doughR * 1.78;
+    ctx.stroke();
+
+    // 生地の溝スジ（星口金から出た縦の凹凸がはっきり見える）
+    ctx.strokeStyle = rgbStr(doughLight);
+    ctx.lineWidth = doughR * 0.48;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(3 * s, -doughR * 0.45);
+    ctx.quadraticCurveTo(-extrudeLen * 0.55, -doughR * 0.42, -extrudeLen, (isSqueezing ? 0 : 3.5 * s) - doughR * 0.38);
+    ctx.moveTo(3 * s, doughR * 0.45);
+    ctx.quadraticCurveTo(-extrudeLen * 0.55, doughR * 0.48, -extrudeLen, (isSqueezing ? 0 : 3.5 * s) + doughR * 0.38);
+    ctx.strokeStyle = rgbStr(doughShadow, 0.7);
+    ctx.lineWidth = Math.max(1.5, doughR * 0.25);
+    ctx.stroke();
+
+    // 生地の先端の星断面
+    drawStarCap(
+      -extrudeLen,
+      isSqueezing ? 0 : 3.5 * s,
+      doughR * 0.92,
+      rgbStr(doughLight),
+      rgbStr(doughShadow),
+      worldTime * 0.8
+    );
+
+    // 3. 金属の星口金（ギザギザの先端ティップ付き・立体メタリック）
+    const metalGrad = ctx.createLinearGradient(0, -15 * s, 0, 15 * s);
+    metalGrad.addColorStop(0, '#AEBAC8');
+    metalGrad.addColorStop(0.45, '#FFFFFF');
+    metalGrad.addColorStop(1, '#7B8796');
+    ctx.fillStyle = metalGrad;
+    ctx.strokeStyle = '#3B424C';
+    ctx.lineWidth = 2.4 * s;
+
+    ctx.beginPath();
+    // 先端の星型ギザギザ歯
+    const tipHalf = (6.8 * nozScale) * s;
+    ctx.moveTo(0, -tipHalf);
+    ctx.lineTo(4 * s, -tipHalf * 0.55);
+    ctx.lineTo(0, -tipHalf * 0.15);
+    ctx.lineTo(4 * s, tipHalf * 0.25);
+    ctx.lineTo(0, tipHalf * 0.65);
+    ctx.lineTo(4 * s, tipHalf);
+    // 口金の円錐ボディ
+    ctx.lineTo(28 * s, 15 * s);
+    ctx.lineTo(28 * s, -15 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 口金の留めリング
+    ctx.fillStyle = '#D0D8E2';
+    ctx.strokeStyle = '#3B424C';
+    ctx.lineWidth = 2 * s;
+    ctx.beginPath();
+    ctx.roundRect(24 * s, -17 * s, 7 * s, 34 * s, 3 * s);
+    ctx.fill();
+    ctx.stroke();
+
+    // 4. 大きくぷっくり膨らんだ不透明の絞り袋本体
+    const swell = 1 + (isSqueezing ? Math.sin(pulse) * 0.06 : Math.sin(worldTime * 2.4) * 0.03);
+    ctx.fillStyle = p.bag;
+    ctx.strokeStyle = '#4A2E16';
+    ctx.lineWidth = 3.2 * s;
+    ctx.beginPath();
+    ctx.moveTo(29 * s, -15 * s);
+    ctx.quadraticCurveTo(78 * s, -44 * s * swell, 126 * s, -36 * s * swell);
+    ctx.quadraticCurveTo(140 * s, 0, 126 * s, 36 * s * swell);
+    ctx.quadraticCurveTo(78 * s, 44 * s * swell, 29 * s, 15 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 袋の内側の色縁取り＆太いカラーバンド（今選んでいる粉の色が一目で分かる）
+    ctx.fillStyle = rgbStr(baseRGB);
+    ctx.strokeStyle = p.rim;
+    ctx.lineWidth = 2.6 * s;
+    ctx.beginPath();
+    ctx.ellipse(78 * s, 0, 24 * s, 28 * s * swell, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 袋の立体ツヤハイライト
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(76 * s, -18 * s * swell, 34 * s, 7 * s, -0.14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5. 絞り袋の後端のキュッと絞った結び目リボンとフリル
+    ctx.fillStyle = p.rim;
+    ctx.strokeStyle = '#4A2E16';
+    ctx.lineWidth = 2.4 * s;
+    ctx.beginPath();
+    ctx.roundRect(122 * s, -18 * s, 9 * s, 36 * s, 4 * s);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = p.bag;
+    ctx.beginPath();
+    ctx.moveTo(130 * s, -15 * s);
+    ctx.lineTo(150 * s, -27 * s);
+    ctx.lineTo(145 * s, 0);
+    ctx.lineTo(150 * s, 27 * s);
+    ctx.lineTo(130 * s, 15 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // チュロスへの砂糖粒付与＆完成3本ごとの段階進行・新色解放
+  // =========================================================
+  function evaluateChurroQuality(churro) {
+    const ideal = 0.60;
+    const dA = Math.abs(churro.cookA - ideal);
+    const dB = Math.abs(churro.cookB - ideal);
+    const avgDiff = (dA + dB) * 0.5;
+    let score = clamp(1.18 - avgDiff * 1.85, 0.35, 1.0);
+    if (churro.drained) score = Math.min(1.0, score + 0.12);
+    return score;
+  }
+
+  function addSugarGrainsToChurro(churro, count) {
+    const quality = evaluateChurroQuality(churro);
+    const maxGrains = Math.round(MIN_SUGAR_GRAINS + quality * 36);
+    if (churro.sugarGrains.length >= maxGrains) return false;
+
+    const addN = Math.min(count, maxGrains - churro.sugarGrains.length);
+    const pts = churro.relPoints;
+    for (let i = 0; i < addN; i++) {
+      const p = pts[Math.floor(Math.random() * pts.length)];
+      const spread = (Math.random() * 2 - 1) * churro.avgR * 0.82;
+      const along = (Math.random() * 2 - 1) * 4;
+      const isStar = quality > 0.72 && Math.random() < 0.24;
+      const isPastel = quality > 0.60 && Math.random() < 0.22;
+      churro.sugarGrains.push({
+        x: p.x + p.nx * spread + along,
+        y: p.y + p.ny * spread + along,
+        size: (2.2 + Math.random() * 2.2) * (quality > 0.75 ? 1.15 : 1.0),
+        star: isStar,
+        pastel: isPastel,
+        hue: Math.floor(Math.random() * 360),
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+
+    sugarPileLevel += addN * (0.6 + quality * 0.8);
+    if (dishSugarCrystals.length < 320 && Math.random() < 0.65) {
+      const a = Math.random() * Math.PI * 2;
+      const d = Math.sqrt(Math.random()) * 0.86;
+      dishSugarCrystals.push({
+        ax: Math.cos(a) * d,
+        ay: Math.sin(a) * d,
+        size: 2.0 + Math.random() * 2.8,
+        twinkle: Math.random() * Math.PI * 2,
+        hue: quality > 0.7 && Math.random() < 0.45 ? Math.floor(Math.random() * 360) : -1
+      });
+    }
+
+    sound.playSugarShara();
+    return true;
+  }
+
+  function finishChurroToCollection(churro) {
+    if (churro.sugarGrains.length < MIN_SUGAR_GRAINS) {
+      addSugarGrainsToChurro(churro, MIN_SUGAR_GRAINS - churro.sugarGrains.length);
+    }
+
+    const quality = evaluateChurroQuality(churro);
+    completedChurros.push({
+      ...churro,
+      quality,
+      bounce: 1.0
+    });
+
+    if (sugarDishChurro === churro) {
+      sugarDishChurro = null;
+    }
+
+    // 完成お祝いキラキラ
+    for (let i = 0; i < 20; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 60 + Math.random() * 140;
+      particles.push({
+        x: layout.sugarDish.x,
+        y: layout.sugarDish.y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 40,
+        life: 0.7 + Math.random() * 0.4,
+        maxLife: 1.1,
+        size: 4 + Math.random() * 5,
+        color: quality > 0.75 ? '#FFE066' : '#FFFFFF',
+        star: true
+      });
+    }
+
+    // ---------------------------------------------------------
+    // 追加仕様4：完成3本ごとに空と提灯の明かりが1段進み、
+    // 同時に新しい粉の色が1色増える（3→4→5→6→7色）！
+    // ---------------------------------------------------------
+    const count = completedChurros.length;
+    const newStage = Math.floor(count / 3);
+    const stageAdvanced = newStage > timeStage;
+    timeStage = newStage;
+
+    const targetUnlocked = Math.min(7, 3 + newStage);
+    let unlockedNewColor = false;
+
+    if (targetUnlocked > unlockedCount) {
+      for (let idx = unlockedCount; idx < targetUnlocked; idx++) {
+        const b = layout.bags[idx];
+        if (b) {
+          b.jump = 1.0;
+          for (let k = 0; k < 28; k++) {
+            const a = Math.random() * Math.PI * 2;
+            const sp = 55 + Math.random() * 165;
+            particles.push({
+              x: b.x,
+              y: b.y - b.r * 0.3,
+              vx: Math.cos(a) * sp,
+              vy: Math.sin(a) * sp - 45,
+              life: 0.95 + Math.random() * 0.5,
+              maxLife: 1.45,
+              size: 5 + Math.random() * 5,
+              color: POWDERS[idx].dot,
+              star: true
+            });
+          }
+        }
+      }
+      unlockedCount = targetUnlocked;
+      unlockedNewColor = true;
+    }
+
+    if (stageAdvanced) {
+      // 提灯からも祝福の灯りパーティクルが舞う
+      for (const lt of layout.lanterns) {
+        for (let k = 0; k < 3; k++) {
+          particles.push({
+            x: lt.x + (Math.random() - 0.5) * 18,
+            y: lt.y + lt.len,
+            vx: (Math.random() - 0.5) * 45,
+            vy: 20 + Math.random() * 35,
+            life: 0.85,
+            maxLife: 0.85,
+            size: 4.5,
+            color: '#FFE066',
+            star: true
+          });
+        }
+      }
+    }
+
+    if (unlockedNewColor || stageAdvanced) {
+      sound.playUnlockAndStageAdvance();
+    } else {
+      sound.playComplete(quality > 0.72);
+    }
+  }
+
+  // =========================================================
+  // タッチ＆ドラッグ操作（文字に頼らないタップとドラッグのみ）
+  // =========================================================
+  const pointer = {
+    active: false,
+    id: null,
+    mode: 'none', // 'draw' | 'carry_bag' | 'grab_pot' | 'grab_rack' | 'roll_sugar'
+    startX: 0,
+    startY: 0,
+    x: 0,
+    y: 0,
+    startTime: 0,
+    movedDist: 0,
+    rawPoints: [],
+    targetChurro: null,
+    grabOffsetX: 0,
+    grabOffsetY: 0
+  };
+
+  function hitTestChurro(churro, px, py, scale = 1, pad = 22) {
+    const pts = churro.relPoints;
+    const hitR = churro.avgR * scale + pad;
+    const hitR2 = hitR * hitR;
+    for (let i = 0; i < pts.length; i++) {
+      const gx = churro.x + pts[i].x * scale;
+      const gy = churro.y + pts[i].y * scale;
+      const dx = px - gx;
+      const dy = py - gy;
+      if (dx * dx + dy * dy <= hitR2) return true;
+    }
+    return false;
+  }
+
+  function clampPointInsideOil(px, py, margin) {
+    const dx = px - layout.potX;
+    const dy = py - layout.potY;
+    const d = Math.hypot(dx, dy);
+    const maxR = Math.max(20, layout.potInnerR - margin);
+    if (d <= maxR) return { x: px, y: py };
+    return {
+      x: layout.potX + (dx / d) * maxR,
+      y: layout.potY + (dy / d) * maxR
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sound.init();
+    idleTime = 0;
+
+    if (pointer.active) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    // 1. 下の台に横一列で並んだ7色の粉の袋タップ判定
+    for (let i = 0; i < POWDERS.length; i++) {
+      const b = layout.bags[i];
+      if (Math.hypot(px - b.x, py - b.y) <= b.r * 1.18) {
+        if (i < unlockedCount) {
+          selectedColor = i;
+          b.jump = 1.0;
+          sound.playSelect(1 + i * 0.06);
+          for (let k = 0; k < 12; k++) {
+            const a = Math.random() * Math.PI * 2;
+            particles.push({
+              x: b.x, y: b.y - b.r * 0.25,
+              vx: Math.cos(a) * 60, vy: Math.sin(a) * 60 - 30,
+              life: 0.45, maxLife: 0.45,
+              size: 4 + Math.random() * 4,
+              color: POWDERS[i].dot,
+              star: false
+            });
+          }
+        } else {
+          b.shake = 1.0;
+          sound.playSelect(0.55);
+        }
+        return;
+      }
+    }
+
+    // 2. 太さ口金ボタンタップ判定
+    for (let i = 0; i < layout.nozzles.length; i++) {
+      const nz = layout.nozzles[i];
+      if (Math.hypot(px - nz.x, py - nz.y) <= nz.r * 1.32) {
+        selectedNozzle = i;
+        sound.playSelect(1.2 - i * 0.18);
+        return;
+      }
+    }
+
+    // 3. 左上の大きな絞り袋を直接ドラッグして鍋へ持っていっても描ける！
+    const bs = layout.bagStand;
+    if (Math.hypot(px - (bs.x + 28 * UI_SCALE), py - (bs.y - 18 * UI_SCALE)) <= bs.r * 1.65) {
+      if (fryingChurros.length >= MAX_FRYING) {
+        potFullFlash = 1.0;
+        sound.playSelect(0.5);
+        return;
+      }
+      pointer.active = true;
+      pointer.id = e.pointerId;
+      pointer.mode = 'carry_bag';
+      pointer.startX = px;
+      pointer.startY = py;
+      pointer.x = px;
+      pointer.y = py;
+      pointer.movedDist = 0;
+      pointer.rawPoints = [];
+      sound.playSelect(1.05);
+      return;
+    }
+
+    // 4. 砂糖皿の上のチュロスを触った場合（ゴロゴロまぶす）
+    if (sugarDishChurro) {
+      const sd = layout.sugarDish;
+      if (Math.hypot(px - sd.x, py - sd.y) <= sd.r * 1.25 || hitTestChurro(sugarDishChurro, px, py, sugarDishChurro.displayScale || 0.72, 24)) {
+        pointer.active = true;
+        pointer.id = e.pointerId;
+        pointer.mode = 'roll_sugar';
+        pointer.x = px;
+        pointer.y = py;
+        pointer.startX = px;
+        pointer.startY = py;
+        addSugarGrainsToChurro(sugarDishChurro, 8);
+        return;
+      }
+    }
+
+    // 5. 油切り網の上のチュロスをドラッグ開始
+    for (let i = rackChurros.length - 1; i >= 0; i--) {
+      const ch = rackChurros[i];
+      if (hitTestChurro(ch, px, py, ch.rackScale || 0.68, 22)) {
+        pointer.active = true;
+        pointer.id = e.pointerId;
+        pointer.mode = 'grab_rack';
+        pointer.targetChurro = ch;
+        pointer.startX = px;
+        pointer.startY = py;
+        pointer.x = px;
+        pointer.y = py;
+        pointer.grabOffsetX = ch.x - px;
+        pointer.grabOffsetY = ch.y - py;
+        pointer.movedDist = 0;
+        return;
+      }
+    }
+
+    // 6. 右下の木の台の小皿に並んだ完成チュロスを触るとぷるんと跳ねる
+    const plates = layout.collectionShelf.plates;
+    for (let pIdx = 0; pIdx < plates.length; pIdx++) {
+      const pl = plates[pIdx];
+      if (Math.hypot(px - pl.x, py - pl.y) <= pl.r * 1.05) {
+        let hitAny = false;
+        for (let cIdx = pIdx; cIdx < completedChurros.length; cIdx += plates.length) {
+          completedChurros[cIdx].bounce = 1.0;
+          hitAny = true;
+        }
+        if (hitAny) {
+          sound.playSugarShara();
+          return;
+        }
+      }
+    }
+
+    // 7. 鍋の中のチュロスに触れた場合（タップならひっくり返す、ドラッグなら網や皿へ上げる）
+    for (let i = fryingChurros.length - 1; i >= 0; i--) {
+      const ch = fryingChurros[i];
+      if (hitTestChurro(ch, px, py, 1.0, 18)) {
+        if (getCookStage(Math.max(ch.cookA, ch.cookB)) === 4) {
+          convertBurntChurroToBlackStar(ch, i);
+          return;
+        }
+        pointer.active = true;
+        pointer.id = e.pointerId;
+        pointer.mode = 'grab_pot';
+        pointer.targetChurro = ch;
+        pointer.startX = px;
+        pointer.startY = py;
+        pointer.x = px;
+        pointer.y = py;
+        pointer.startTime = performance.now();
+        pointer.movedDist = 0;
+        pointer.grabOffsetX = ch.x - px;
+        pointer.grabOffsetY = ch.y - py;
+        return;
+      }
+    }
+
+    // 8. 鍋の油の上をドラッグ開始 → 大きな絞り袋でチュロスを描く！
+    const distPot = Math.hypot(px - layout.potX, py - layout.potY);
+    if (distPot <= layout.potInnerR * 1.03) {
+      if (fryingChurros.length >= MAX_FRYING) {
+        potFullFlash = 1.0;
+        sound.playSelect(0.5);
+        return;
+      }
+      const baseR = NOZZLE_SIZES[selectedNozzle].radius * UI_SCALE;
+      const clamped = clampPointInsideOil(px, py, baseR * 1.25);
+      pointer.active = true;
+      pointer.id = e.pointerId;
+      pointer.mode = 'draw';
+      pointer.startX = clamped.x;
+      pointer.startY = clamped.y;
+      pointer.x = clamped.x;
+      pointer.y = clamped.y;
+      pointer.movedDist = 0;
+      pointer.rawPoints = [{ x: clamped.x, y: clamped.y, r: baseR }];
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointer.active || e.pointerId !== pointer.id) return;
+    e.preventDefault();
+    idleTime = 0;
+
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const stepDist = Math.hypot(px - pointer.x, py - pointer.y);
+    pointer.movedDist += stepDist;
+
+    if (pointer.mode === 'carry_bag') {
+      pointer.x = px;
+      pointer.y = py;
+      // 絞り袋を鍋の油の上へ運んだ瞬間からそのまま生地が絞られて線を描き始める！
+      if (Math.hypot(px - layout.potX, py - layout.potY) <= layout.potInnerR * 0.96) {
+        const baseR = NOZZLE_SIZES[selectedNozzle].radius * UI_SCALE;
+        const clamped = clampPointInsideOil(px, py, baseR * 1.25);
+        pointer.mode = 'draw';
+        pointer.rawPoints = [{ x: clamped.x, y: clamped.y, r: baseR }];
+        pointer.x = clamped.x;
+        pointer.y = clamped.y;
+      }
+    } else if (pointer.mode === 'draw') {
+      const baseR = NOZZLE_SIZES[selectedNozzle].radius * UI_SCALE;
+      const speedFactor = clamp(1.10 - stepDist * 0.006, 0.88, 1.12);
+      const r = baseR * speedFactor;
+      const clamped = clampPointInsideOil(px, py, baseR * 1.25);
+      const last = pointer.rawPoints[pointer.rawPoints.length - 1];
+      const d = Math.hypot(clamped.x - last.x, clamped.y - last.y);
+      // 渦やハートを細かく何周も描けるよう3.5px刻み・最大520点まで記録
+      if (d >= 3.5 && pointer.rawPoints.length < 520) {
+        pointer.rawPoints.push({ x: clamped.x, y: clamped.y, r });
+      }
+      sound.setSqueeze(stepDist, selectedNozzle / 2);
+      pointer.x = clamped.x;
+      pointer.y = clamped.y;
+    } else if (pointer.mode === 'grab_pot') {
+      pointer.x = px;
+      pointer.y = py;
+      if (pointer.movedDist > 18 && pointer.targetChurro) {
+        pointer.targetChurro.isDragging = true;
+        pointer.targetChurro.dragX = px + pointer.grabOffsetX;
+        pointer.targetChurro.dragY = py + pointer.grabOffsetY;
+      }
+    } else if (pointer.mode === 'grab_rack') {
+      pointer.x = px;
+      pointer.y = py;
+      const ch = pointer.targetChurro;
+      if (ch) {
+        ch.isDragging = true;
+        ch.dragX = px + pointer.grabOffsetX * 0.5;
+        ch.dragY = py + pointer.grabOffsetY * 0.5;
+
+        const sd = layout.sugarDish;
+        if (Math.hypot(px - sd.x, py - sd.y) <= sd.r * 1.15 && stepDist > 2) {
+          if (sugarDishChurro && sugarDishChurro !== ch) {
+            finishChurroToCollection(sugarDishChurro);
+          }
+          const idx = rackChurros.indexOf(ch);
+          if (idx !== -1) rackChurros.splice(idx, 1);
+          ch.isDragging = false;
+          placeChurroOnSugarDish(ch);
+          pointer.mode = 'roll_sugar';
+          addSugarGrainsToChurro(ch, 6);
+        }
+      }
+    } else if (pointer.mode === 'roll_sugar') {
+      if (sugarDishChurro && stepDist > 1.5) {
+        const sd = layout.sugarDish;
+        const dx = clamp(px - sd.x, -sd.r * 0.35, sd.r * 0.35);
+        const dy = clamp(py - sd.y, -sd.r * 0.35, sd.r * 0.35);
+        sugarDishChurro.x = sd.x + dx * 0.55;
+        sugarDishChurro.y = sd.y + dy * 0.55;
+        const grainsToAdd = Math.max(1, Math.floor(stepDist * 0.38));
+        addSugarGrainsToChurro(sugarDishChurro, grainsToAdd);
+
+        if (Math.random() < 0.65) {
+          particles.push({
+            x: px + (Math.random() - 0.5) * 26,
+            y: py + (Math.random() - 0.5) * 26,
+            vx: (Math.random() - 0.5) * 60,
+            vy: -25 - Math.random() * 50,
+            life: 0.45, maxLife: 0.45,
+            size: 2.5 + Math.random() * 3,
+            color: '#FFFFFF',
+            star: Math.random() < 0.4
+          });
+        }
+      }
+      pointer.x = px;
+      pointer.y = py;
+    }
+  });
+
+  function placeChurroOnRack(ch) {
+    ch.drained = true;
+    ch.isDragging = false;
+    const r = layout.rack;
+    const maxDim = Math.max(ch.spanW, ch.spanH);
+    ch.rackScale = clamp((Math.min(r.w, r.h) * 0.68) / maxDim, 0.36, 0.80);
+    const slotIdx = rackChurros.length % 4;
+    ch.x = r.x + r.w * (0.26 + (slotIdx % 2) * 0.48);
+    ch.y = r.y + r.h * (0.34 + Math.floor(slotIdx / 2) * 0.36);
+    ch.dripTimer = 1.2;
+    rackChurros.push(ch);
+    const quality = evaluateChurroQuality(ch);
+    sound.playRackPlace(quality > 0.65);
+
+    if (rackChurros.length > 4) {
+      const oldest = rackChurros.shift();
+      if (sugarDishChurro) finishChurroToCollection(sugarDishChurro);
+      placeChurroOnSugarDish(oldest);
+    }
+  }
+
+  function placeChurroOnSugarDish(ch) {
+    if (sugarDishChurro && sugarDishChurro !== ch) {
+      finishChurroToCollection(sugarDishChurro);
+    }
+    const sd = layout.sugarDish;
+    const maxDim = Math.max(ch.spanW, ch.spanH);
+    ch.displayScale = clamp((sd.r * 1.55) / maxDim, 0.38, 0.82);
+    ch.x = sd.x;
+    ch.y = sd.y;
+    ch.isDragging = false;
+    sugarDishChurro = ch;
+    addSugarGrainsToChurro(ch, 12);
+  }
+
+  function endPointer(e) {
+    if (!pointer.active || (e && e.pointerId !== pointer.id)) return;
+    sound.stopSqueeze();
+
+    if (pointer.mode === 'draw') {
+      const geom = buildFaithfulChurroGeometry(pointer.rawPoints);
+      if (geom && geom.length >= 22 && fryingChurros.length < MAX_FRYING) {
+        fryingChurros.push({
+          powderId: selectedColor,
+          nozzleIdx: selectedNozzle,
+          x: geom.cx,
+          y: geom.cy,
+          avgR: geom.avgR,
+          spanW: geom.spanW,
+          spanH: geom.spanH,
+          relPoints: geom.relPoints,
+          cookA: 0,
+          cookB: 0,
+          flipped: false,
+          flipCount: 0,
+          flipAnim: 0,
+          drained: false,
+          sugarGrains: [],
+          burnSmokeTimer: 0,
+          burntStayTime: 0,
+          sparkleTimer: 0,
+          isDragging: false,
+          dragX: geom.cx,
+          dragY: geom.cy
+        });
+        oilRipples.push({ x: geom.cx, y: geom.cy, r: 12, maxR: Math.max(geom.spanW, geom.spanH) * 0.65, alpha: 0.7 });
+        sound.playSplash();
+      } else {
+        for (let i = fryingChurros.length - 1; i >= 0; i--) {
+          const ch = fryingChurros[i];
+          if (hitTestChurro(ch, pointer.startX, pointer.startY, 1.0, 26)) {
+            flipChurro(ch);
+            break;
+          }
+        }
+      }
+    } else if (pointer.mode === 'grab_pot') {
+      const ch = pointer.targetChurro;
+      if (ch) {
+        ch.isDragging = false;
+        const elapsed = performance.now() - pointer.startTime;
+        if (pointer.movedDist <= 18 && elapsed < 420) {
+          flipChurro(ch);
+        } else {
+          const dropX = pointer.x;
+          const dropY = pointer.y;
+          const r = layout.rack;
+          const sd = layout.sugarDish;
+          const inRack = dropX >= r.x - 24 && dropX <= r.x + r.w + 24 && dropY >= r.y - 24 && dropY <= r.y + r.h + 24;
+          const inSugar = Math.hypot(dropX - sd.x, dropY - sd.y) <= sd.r * 1.28;
+
+          if (inRack) {
+            const idx = fryingChurros.indexOf(ch);
+            if (idx !== -1) fryingChurros.splice(idx, 1);
+            placeChurroOnRack(ch);
+          } else if (inSugar) {
+            const idx = fryingChurros.indexOf(ch);
+            if (idx !== -1) fryingChurros.splice(idx, 1);
+            placeChurroOnSugarDish(ch);
+          } else {
+            const clamped = clampPointInsideOil(ch.dragX, ch.dragY, Math.min(layout.potInnerR * 0.4, Math.max(ch.spanW, ch.spanH) * 0.35));
+            ch.x = clamped.x;
+            ch.y = clamped.y;
+            oilRipples.push({ x: ch.x, y: ch.y, r: 10, maxR: 55, alpha: 0.5 });
+            sound.playSplash();
+          }
+        }
+      }
+    } else if (pointer.mode === 'grab_rack') {
+      const ch = pointer.targetChurro;
+      if (ch) {
+        ch.isDragging = false;
+        const sd = layout.sugarDish;
+        const shelf = layout.collectionShelf;
+        if (Math.hypot(pointer.x - sd.x, pointer.y - sd.y) <= sd.r * 1.32 || pointer.movedDist <= 14) {
+          const idx = rackChurros.indexOf(ch);
+          if (idx !== -1) rackChurros.splice(idx, 1);
+          placeChurroOnSugarDish(ch);
+        } else if (pointer.x >= shelf.x && pointer.x <= shelf.x + shelf.w && pointer.y >= shelf.y && pointer.y <= shelf.y + shelf.h) {
+          const idx = rackChurros.indexOf(ch);
+          if (idx !== -1) rackChurros.splice(idx, 1);
+          finishChurroToCollection(ch);
+        }
+      }
+    } else if (pointer.mode === 'roll_sugar') {
+      if (sugarDishChurro && sugarDishChurro.sugarGrains.length >= MIN_SUGAR_GRAINS) {
+        finishChurroToCollection(sugarDishChurro);
+      }
+    }
+
+    pointer.active = false;
+    pointer.id = null;
+    pointer.mode = 'none';
+    pointer.targetChurro = null;
+    pointer.rawPoints = [];
+  }
+
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  function flipChurro(ch) {
+    ch.flipped = !ch.flipped;
+    ch.flipCount++;
+    ch.flipAnim = 1.0;
+    oilRipples.push({ x: ch.x, y: ch.y, r: 8, maxR: Math.max(ch.spanW, ch.spanH) * 0.55, alpha: 0.65 });
+    sound.playFlip();
+  }
+
+  function convertBurntChurroToBlackStar(ch, indexInPot) {
+    if (indexInPot >= 0) fryingChurros.splice(indexInPot, 1);
+    burntStars.push({
+      x: ch.x,
+      y: ch.y,
+      flyT: 0,
+      wobble: Math.random() * Math.PI * 2
+    });
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * Math.PI * 2;
+      particles.push({
+        x: ch.x + (Math.random() - 0.5) * 30,
+        y: ch.y + (Math.random() - 0.5) * 30,
+        vx: Math.cos(a) * 45,
+        vy: Math.sin(a) * 45 - 35,
+        life: 0.8, maxLife: 0.8,
+        size: 10 + Math.random() * 10,
+        color: 'rgba(70, 62, 60, 0.7)',
+        star: false
+      });
+    }
+    sound.playBurn();
+  }
+
+  // =========================================================
+  // 時間経過アップデート（放置しても世界が動き続ける）
+  // =========================================================
+  let potFullFlash = 0;
+  let lastTime = performance.now();
+
+  function update(dt) {
+    worldTime += dt;
+    idleTime += dt;
+
+    // 完成3本ごとの時間帯段階へ滑らかに遷移（昼0 → 夕方1 → 夜2 → 朝昼3...）
+    timeStageLerp += (timeStage - timeStageLerp) * Math.min(1, dt * 1.6);
+
+    if (potFullFlash > 0) potFullFlash = Math.max(0, potFullFlash - dt * 2.2);
+
+    // 流れる雲
+    for (const c of clouds) {
+      c.x = (c.x + c.v * dt) % 1.25;
+    }
+
+    // 粉袋のアニメーション
+    for (const b of layout.bags) {
+      if (b.jump > 0) b.jump = Math.max(0, b.jump - dt * 3.5);
+      if (b.shake > 0) b.shake = Math.max(0, b.shake - dt * 3.5);
+    }
+
+    // 放置していても油がぐつぐつ泡立ち、湯気が立ち上る
+    const bubbleSpawnRate = 14 + fryingChurros.length * 10;
+    if (Math.random() < bubbleSpawnRate * dt) {
+      let bx, by, br;
+      if (fryingChurros.length > 0 && Math.random() < 0.72) {
+        const ch = fryingChurros[Math.floor(Math.random() * fryingChurros.length)];
+        const pt = ch.relPoints[Math.floor(Math.random() * ch.relPoints.length)];
+        bx = ch.x + pt.x + (Math.random() - 0.5) * ch.avgR * 1.8;
+        by = ch.y + pt.y + (Math.random() - 0.5) * ch.avgR * 1.8;
+        br = (2.2 + Math.random() * 4.5) * (ch.avgR / (11.2 * UI_SCALE));
+      } else {
+        const a = Math.random() * Math.PI * 2;
+        const d = Math.sqrt(Math.random()) * layout.potInnerR * 0.88;
+        bx = layout.potX + Math.cos(a) * d;
+        by = layout.potY + Math.sin(a) * d;
+        br = 2.5 + Math.random() * 5.5;
+      }
+      oilBubbles.push({
+        x: bx, y: by,
+        r: Math.max(1.8, br),
+        life: 0,
+        maxLife: 0.35 + Math.random() * 0.55
+      });
+    }
+
+    for (let i = oilBubbles.length - 1; i >= 0; i--) {
+      const b = oilBubbles[i];
+      b.life += dt;
+      b.y -= dt * 8;
+      if (b.life >= b.maxLife) oilBubbles.splice(i, 1);
+    }
+
+    for (let i = oilRipples.length - 1; i >= 0; i--) {
+      const rp = oilRipples[i];
+      rp.r += dt * 75;
+      rp.alpha -= dt * 0.85;
+      if (rp.alpha <= 0 || rp.r >= rp.maxR) oilRipples.splice(i, 1);
+    }
+
+    // 鍋から立ち上る湯気（放置中もゆらゆら揺れる）
+    if (Math.random() < 4.5 * dt) {
+      const a = Math.random() * Math.PI * 2;
+      const d = Math.sqrt(Math.random()) * layout.potInnerR * 0.78;
+      steams.push({
+        x: layout.potX + Math.cos(a) * d,
+        y: layout.potY + Math.sin(a) * d,
+        vy: -22 - Math.random() * 18,
+        swayPhase: Math.random() * Math.PI * 2,
+        r: (16 + Math.random() * 20) * UI_SCALE,
+        life: 0,
+        maxLife: 2.0 + Math.random() * 1.2,
+        dark: false
+      });
+    }
+
+    // 揚げ中のチュロス進行（描いた線が太いほど遅く、細いほど速い）
+    const refRadius = 11.2 * UI_SCALE;
+    for (let i = fryingChurros.length - 1; i >= 0; i--) {
+      const ch = fryingChurros[i];
+      if (ch.flipAnim > 0) ch.flipAnim = Math.max(0, ch.flipAnim - dt * 3.8);
+
+      if (ch.isDragging) continue;
+
+      ch.x += Math.sin(worldTime * 1.8 + i * 2.1) * 0.12;
+      ch.y += Math.cos(worldTime * 1.5 + i * 1.7) * 0.12;
+
+      const thicknessRatio = clamp(ch.avgR / refRadius, 0.55, 1.65);
+      const baseRate = 0.095 / Math.pow(thicknessRatio, 1.28);
+
+      if (!ch.flipped) {
+        ch.cookA += baseRate * dt;
+        ch.cookB += baseRate * 0.16 * dt;
+      } else {
+        ch.cookB += baseRate * dt;
+        ch.cookA += baseRate * 0.16 * dt;
+      }
+
+      const stageA = getCookStage(ch.cookA);
+      const stageB = getCookStage(ch.cookB);
+      if (stageA === 2 && stageB === 2) {
+        ch.sparkleTimer -= dt;
+        if (ch.sparkleTimer <= 0) {
+          ch.sparkleTimer = 0.28;
+          const pt = ch.relPoints[Math.floor(Math.random() * ch.relPoints.length)];
+          particles.push({
+            x: ch.x + pt.x,
+            y: ch.y + pt.y,
+            vx: (Math.random() - 0.5) * 24,
+            vy: -25 - Math.random() * 25,
+            life: 0.55, maxLife: 0.55,
+            size: 5 * UI_SCALE,
+            color: '#FFF078',
+            star: true
+          });
+        }
+      }
+
+      if (stageA === 4 || stageB === 4) {
+        ch.burnSmokeTimer -= dt;
+        ch.burntStayTime += dt;
+        if (ch.burnSmokeTimer <= 0) {
+          ch.burnSmokeTimer = 0.16;
+          const pt = ch.relPoints[Math.floor(Math.random() * ch.relPoints.length)];
+          steams.push({
+            x: ch.x + pt.x,
+            y: ch.y + pt.y,
+            vy: -38 - Math.random() * 22,
+            swayPhase: Math.random() * Math.PI * 2,
+            r: (14 + Math.random() * 14) * UI_SCALE,
+            life: 0,
+            maxLife: 1.35,
+            dark: true
+          });
+        }
+        if (ch.burntStayTime > 2.8) {
+          convertBurntChurroToBlackStar(ch, i);
+        }
+      }
+    }
+
+    // 網の上の油滴ポタポタ
+    for (const ch of rackChurros) {
+      if (ch.dripTimer > 0) {
+        ch.dripTimer -= dt;
+        if (Math.random() < 4 * dt) {
+          particles.push({
+            x: ch.x + (Math.random() - 0.5) * 30,
+            y: ch.y + 12,
+            vx: 0,
+            vy: 45 + Math.random() * 25,
+            life: 0.35, maxLife: 0.35,
+            size: 3.5,
+            color: '#F5B82E',
+            star: false
+          });
+        }
+      }
+    }
+
+    if (sugarDishChurro && pointer.mode !== 'roll_sugar') {
+      sugarDishChurro.x = layout.sugarDish.x + Math.sin(worldTime * 2.6) * 4;
+    }
+
+    for (const ch of completedChurros) {
+      if (ch.bounce > 0) ch.bounce = Math.max(0, ch.bounce - dt * 2.8);
+    }
+
+    for (const st of burntStars) {
+      if (st.flyT < 1) {
+        st.flyT = Math.min(1, st.flyT + dt * 1.9);
+      }
+    }
+
+    for (let i = steams.length - 1; i >= 0; i--) {
+      const s = steams[i];
+      s.life += dt;
+      s.y += s.vy * dt;
+      s.x += Math.sin(worldTime * 2.2 + s.swayPhase) * 14 * dt;
+      s.r += dt * 10 * UI_SCALE;
+      if (s.life >= s.maxLife) steams.splice(i, 1);
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 65 * dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    sound.updateFrying(fryingChurros.length, dt);
+  }
+
+  // =========================================================
+  // 描画処理（屋台・空・提灯・大鍋・横一列粉袋・網・砂糖皿・木の台と皿）
+  // =========================================================
+  function getStageEnvironment(stageVal) {
+    // 0: 昼（青空） → 1: 夕方（茜空＋提灯ほんのり点灯） → 2: 夜の屋台（星空＋提灯満灯）
+    const states = [
+      { skyTop: [108, 198, 255], skyBot: [204, 240, 255], wood: [172, 112, 62], glow: 0.04, stars: 0.0 },
+      { skyTop: [232, 98, 64],   skyBot: [255, 192, 102], wood: [148, 86, 46],  glow: 0.65, stars: 0.22 },
+      { skyTop: [20, 26, 66],    skyBot: [48, 40, 96],    wood: [98, 58, 36],   glow: 1.00, stars: 1.00 }
+    ];
+    const m = ((stageVal % 3) + 3) % 3;
+    const idx0 = Math.floor(m);
+    const idx1 = (idx0 + 1) % 3;
+    const frac = m - idx0;
+    const a = states[idx0];
+    const b = states[idx1];
+    return {
+      skyTop: lerpRGB(a.skyTop, b.skyTop, frac),
+      skyBot: lerpRGB(a.skyBot, b.skyBot, frac),
+      wood: lerpRGB(a.wood, b.wood, frac),
+      lanternGlow: lerp(a.glow, b.glow, frac),
+      starAlpha: lerp(a.stars, b.stars, frac),
+      phaseMod: m
+    };
+  }
+
+  function drawStarShape(cx, cy, rOuter, rInner, points, fill) {
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI) / points;
+      const r = i % 2 === 0 ? rOuter : rInner;
+      const px = cx + Math.cos(a) * r;
+      const py = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+
+  function drawBackgroundAndLanterns(env) {
+    const skyH = H * 0.145;
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, skyH);
+    skyGrad.addColorStop(0, rgbStr(env.skyTop));
+    skyGrad.addColorStop(1, rgbStr(env.skyBot));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, skyH);
+
+    // 昼の太陽・夕方の夕日・夜の三日月
+    if (env.starAlpha < 0.65) {
+      const isDusk = env.lanternGlow > 0.35;
+      const sunX = isDusk ? W * 0.68 : W * 0.24;
+      const sunY = isDusk ? skyH * 0.68 : skyH * 0.44;
+      ctx.fillStyle = isDusk ? 'rgba(255, 148, 68, 0.92)' : 'rgba(255, 246, 170, 0.95)';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 19 * UI_SCALE, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#FFF6C4';
+      ctx.beginPath();
+      ctx.arc(W * 0.82, skyH * 0.45, 16 * UI_SCALE, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rgbStr(env.skyTop);
+      ctx.beginPath();
+      ctx.arc(W * 0.82 + 6 * UI_SCALE, skyH * 0.41, 14 * UI_SCALE, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 夜空の星
+    if (env.starAlpha > 0.02) {
+      for (const st of nightStars) {
+        const tw = (0.55 + 0.45 * Math.sin(worldTime * 3.2 + st.phase)) * env.starAlpha;
+        ctx.fillStyle = `rgba(255, 252, 210, ${tw})`;
+        ctx.beginPath();
+        ctx.arc(st.x * W, st.y * H, st.size * UI_SCALE, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 流れる雲
+    const cloudAlpha = clamp(1.0 - env.starAlpha * 0.7, 0.24, 0.90);
+    ctx.fillStyle = env.lanternGlow > 0.4 && env.starAlpha < 0.45
+      ? `rgba(255, 212, 168, ${cloudAlpha})`
+      : `rgba(255, 255, 255, ${cloudAlpha})`;
+    for (const c of clouds) {
+      const cx = (c.x - 0.1) * W;
+      const cy = c.y * H;
+      const cr = 18 * c.s * UI_SCALE;
+      ctx.beginPath();
+      ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+      ctx.arc(cx + cr * 0.85, cy + cr * 0.1, cr * 0.78, 0, Math.PI * 2);
+      ctx.arc(cx - cr * 0.82, cy + cr * 0.15, cr * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 屋台の木目調理カウンター
+    const woodDark = lerpRGB(env.wood, [40, 20, 8], 0.36);
+    const woodGrad = ctx.createLinearGradient(0, skyH, 0, H);
+    woodGrad.addColorStop(0, rgbStr(env.wood));
+    woodGrad.addColorStop(1, rgbStr(woodDark));
+    ctx.fillStyle = woodGrad;
+    ctx.fillRect(0, skyH, W, H - skyH);
+
+    // 木目の板目ライン
+    ctx.strokeStyle = 'rgba(35, 16, 4, 0.22)';
+    ctx.lineWidth = 2;
+    for (let i = 1; i <= 6; i++) {
+      const py = skyH + ((H - skyH) / 6) * i;
+      ctx.beginPath();
+      ctx.moveTo(0, py);
+      ctx.lineTo(W, py);
+      ctx.stroke();
+    }
+
+    // 屋台の軒先屋根（赤白ストライプオーニング）
+    const stripeCount = 18;
+    const sw = W / stripeCount;
+    const roofH = H * 0.040;
+    for (let i = 0; i < stripeCount; i++) {
+      ctx.fillStyle = i % 2 === 0 ? '#D94E3B' : '#FFF4E0';
+      ctx.beginPath();
+      ctx.rect(i * sw, 0, sw + 1, roofH);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(i * sw + sw * 0.5, roofH, sw * 0.5, 0, Math.PI);
+      ctx.fill();
+    }
+
+    // 提灯を吊るす綱
+    ctx.strokeStyle = '#3B2314';
+    ctx.lineWidth = 3 * UI_SCALE;
+    ctx.beginPath();
+    ctx.moveTo(0, H * 0.02);
+    ctx.quadraticCurveTo(W * 0.5, H * 0.068, W, H * 0.02);
+    ctx.stroke();
+
+    // 12個の屋台提灯（常時ゆらゆら揺れ、完成3本ごとの段階進行でぱっと明るく灯る）
+    for (let i = 0; i < layout.lanterns.length; i++) {
+      const lt = layout.lanterns[i];
+      const swing = Math.sin(worldTime * 2.1 + lt.phase) * 0.14 + Math.sin(worldTime * 0.9 + i) * 0.05;
+      const lr = Math.min(W * 0.021, H * 0.031);
+
+      ctx.save();
+      ctx.translate(lt.x, lt.y);
+      ctx.rotate(swing);
+
+      ctx.strokeStyle = '#2D1A0E';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, lt.len * 0.45);
+      ctx.stroke();
+
+      const cy = lt.len * 0.45 + lr * 1.15;
+
+      if (env.lanternGlow > 0.08) {
+        const g = ctx.createRadialGradient(0, cy, lr * 0.2, 0, cy, lr * 3.4);
+        g.addColorStop(0, `rgba(255, 215, 115, ${0.72 * env.lanternGlow})`);
+        g.addColorStop(1, 'rgba(255, 140, 40, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, cy, lr * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const bodyColors = [
+        env.lanternGlow > 0.4 ? '#FF7B47' : '#E84A38',
+        env.lanternGlow > 0.4 ? '#FFE999' : '#FFF3D1',
+        env.lanternGlow > 0.4 ? '#FF9AD5' : '#F47BB2'
+      ];
+      ctx.fillStyle = bodyColors[lt.colorType];
+      ctx.beginPath();
+      ctx.ellipse(0, cy, lr * 0.92, lr * 1.18, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 提灯の中の灯芯ハイライト
+      if (env.lanternGlow > 0.35) {
+        ctx.fillStyle = `rgba(255, 250, 210, ${0.65 * env.lanternGlow})`;
+        ctx.beginPath();
+        ctx.ellipse(0, cy, lr * 0.42, lr * 0.58, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = 'rgba(120, 35, 15, 0.35)';
+      ctx.lineWidth = 1.3;
+      for (let r = -1; r <= 1; r++) {
+        ctx.beginPath();
+        ctx.ellipse(0, cy + r * lr * 0.42, lr * 0.88, lr * 0.18, 0, 0, Math.PI);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#2B1D19';
+      ctx.fillRect(-lr * 0.48, cy - lr * 1.24, lr * 0.96, lr * 0.22);
+      ctx.fillRect(-lr * 0.44, cy + lr * 1.04, lr * 0.88, lr * 0.22);
+      ctx.strokeStyle = '#E8A838';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, cy + lr * 1.26);
+      ctx.lineTo(0, cy + lr * 1.65);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  function drawGreatOilPot(env) {
+    const { potX, potY, potOuterR, potInnerR } = layout;
+
+    // 鍋の下の落ち影
+    ctx.fillStyle = 'rgba(20, 10, 4, 0.42)';
+    ctx.beginPath();
+    ctx.arc(potX + 6, potY + 12, potOuterR * 1.01, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 左右の真鍮取っ手
+    ctx.strokeStyle = '#C9963B';
+    ctx.lineWidth = Math.max(8, potOuterR * 0.048);
+    ctx.beginPath();
+    ctx.arc(potX - potOuterR * 0.93, potY, potOuterR * 0.17, Math.PI * 0.56, Math.PI * 1.44);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(potX + potOuterR * 0.93, potY, potOuterR * 0.17, -Math.PI * 0.44, Math.PI * 0.44);
+    ctx.stroke();
+
+    // 鋳鉄の大鍋外縁（画面幅の6割以上を占める大鍋）
+    const rimGrad = ctx.createRadialGradient(
+      potX - potOuterR * 0.25, potY - potOuterR * 0.25, potInnerR * 0.7,
+      potX, potY, potOuterR
+    );
+    rimGrad.addColorStop(0, '#50535C');
+    rimGrad.addColorStop(0.75, '#2C2E35');
+    rimGrad.addColorStop(0.93, '#444852');
+    rimGrad.addColorStop(1, '#1B1C20');
+    ctx.fillStyle = rimGrad;
+    ctx.beginPath();
+    ctx.arc(potX, potY, potOuterR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#1E1812';
+    ctx.beginPath();
+    ctx.arc(potX, potY, potInnerR * 1.035, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 6本同時揚げインジケーター玉（鍋の上縁）
+    for (let i = 0; i < MAX_FRYING; i++) {
+      const a = -Math.PI * 0.68 + (i / (MAX_FRYING - 1)) * (Math.PI * 0.36);
+      const lx = potX + Math.cos(a) * ((potOuterR + potInnerR) * 0.5);
+      const ly = potY + Math.sin(a) * ((potOuterR + potInnerR) * 0.5);
+      const filled = i < fryingChurros.length;
+      const lr = Math.max(6, potOuterR * 0.028) * (potFullFlash > 0 ? 1 + Math.sin(potFullFlash * 16) * 0.25 : 1);
+
+      ctx.fillStyle = '#18191D';
+      ctx.beginPath();
+      ctx.arc(lx, ly, lr * 1.25, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = potFullFlash > 0 ? '#FF5E4D' : (filled ? '#FFB938' : '#4A4E58');
+      ctx.beginPath();
+      ctx.arc(lx, ly, lr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 黄金色の熱い油
+    const oilGrad = ctx.createRadialGradient(
+      potX - potInnerR * 0.18, potY - potInnerR * 0.18, potInnerR * 0.08,
+      potX, potY, potInnerR
+    );
+    oilGrad.addColorStop(0, '#FFE26A');
+    oilGrad.addColorStop(0.58, '#F4B428');
+    oilGrad.addColorStop(0.88, '#D98614');
+    oilGrad.addColorStop(1, '#A65B08');
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(potX, potY, potInnerR, 0, Math.PI * 2);
+    ctx.fillStyle = oilGrad;
+    ctx.fill();
+    ctx.clip();
+
+    // 油の対流ゆらぎリング
+    ctx.strokeStyle = 'rgba(255, 245, 175, 0.22)';
+    ctx.lineWidth = 3 * UI_SCALE;
+    for (let k = 0; k < 3; k++) {
+      const rr = potInnerR * (0.28 + k * 0.24) + Math.sin(worldTime * 1.6 + k * 2) * 8;
+      ctx.beginPath();
+      ctx.ellipse(
+        potX + Math.cos(worldTime * 0.9 + k) * 10,
+        potY + Math.sin(worldTime * 1.1 + k) * 10,
+        rr, rr * 0.88, worldTime * 0.25 + k, 0, Math.PI * 2
+      );
+      ctx.stroke();
+    }
+
+    if (env.lanternGlow > 0.25) {
+      ctx.fillStyle = `rgba(255, 195, 100, ${0.16 * env.lanternGlow})`;
+      for (let i = 0; i < 4; i++) {
+        const rx = potX - potInnerR * 0.55 + i * potInnerR * 0.36 + Math.sin(worldTime * 2 + i) * 6;
+        const ry = potY - potInnerR * 0.55;
+        ctx.beginPath();
+        ctx.ellipse(rx, ry, 18 * UI_SCALE, 10 * UI_SCALE, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    for (const rp of oilRipples) {
+      ctx.strokeStyle = `rgba(255, 250, 205, ${rp.alpha})`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    for (const ch of fryingChurros) {
+      if (ch.isDragging) continue;
+      drawChurro(ch, { inOil: true });
+
+      const sA = getCookStage(ch.cookA);
+      const sB = getCookStage(ch.cookB);
+      if (!ch.flipped && sA >= 2 && sB <= 1 && sA < 4) {
+        drawFlipHintIcon(ch.x, ch.y - Math.min(ch.spanH * 0.42, 46 * UI_SCALE));
+      } else if (sA === 2 && sB === 2) {
+        drawLiftHintIcon(ch.x, ch.y - Math.min(ch.spanH * 0.42, 46 * UI_SCALE));
+      }
+    }
+
+    for (const b of oilBubbles) {
+      const t = b.life / b.maxLife;
+      const r = b.r * (0.6 + t * 0.65);
+      const alpha = (1 - t) * 0.72;
+      ctx.strokeStyle = `rgba(255, 252, 220, ${alpha})`;
+      ctx.fillStyle = `rgba(255, 248, 195, ${alpha * 0.35})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFlipHintIcon(x, y) {
+    const bob = Math.sin(worldTime * 6) * 4;
+    const r = 14 * UI_SCALE;
+    ctx.save();
+    ctx.translate(x, y + bob);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#E87A1E';
+    ctx.lineWidth = 2.6 * UI_SCALE;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.58, -Math.PI * 0.75, Math.PI * 0.45);
+    ctx.stroke();
+    const ax = Math.cos(Math.PI * 0.45) * r * 0.58;
+    const ay = Math.sin(Math.PI * 0.45) * r * 0.58;
+    ctx.fillStyle = '#E87A1E';
+    ctx.beginPath();
+    ctx.moveTo(ax + 5 * UI_SCALE, ay);
+    ctx.lineTo(ax - 4 * UI_SCALE, ay - 5 * UI_SCALE);
+    ctx.lineTo(ax - 3 * UI_SCALE, ay + 5 * UI_SCALE);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawLiftHintIcon(x, y) {
+    const bob = Math.sin(worldTime * 7) * 5;
+    const r = 15 * UI_SCALE;
+    ctx.save();
+    ctx.translate(x, y + bob);
+    ctx.fillStyle = 'rgba(255, 246, 175, 0.96)';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    drawStarShape(-3 * UI_SCALE, 1 * UI_SCALE, r * 0.52, r * 0.24, 5, '#F29F05');
+    ctx.strokeStyle = '#D95204';
+    ctx.lineWidth = 2.5 * UI_SCALE;
+    ctx.beginPath();
+    ctx.moveTo(3 * UI_SCALE, 3 * UI_SCALE);
+    ctx.lineTo(9 * UI_SCALE, -5 * UI_SCALE);
+    ctx.moveTo(4 * UI_SCALE, -5 * UI_SCALE);
+    ctx.lineTo(9 * UI_SCALE, -5 * UI_SCALE);
+    ctx.lineTo(9 * UI_SCALE, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 修正2：鍋の外の下の木の台の上に横一列に並ぶ7色の粉袋＆口金
+  // 最初から3色は大きく鮮やかな色丸ではっきり選べる表示にし、
+  // 未解放の袋も暗い穴ではなく清潔な布袋＋次の解放までの星ドットで表示
+  // =========================================================
+  function drawHorizontalPowderShelf() {
+    const sh = layout.powderShelf;
+
+    // 横長の木の粉置き台
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 10, 3, 0.36)';
+    ctx.beginPath();
+    ctx.roundRect(sh.x + 3, sh.y + 5, sh.w, sh.h, 14);
+    ctx.fill();
+
+    const boardGrad = ctx.createLinearGradient(sh.x, sh.y, sh.x, sh.y + sh.h);
+    boardGrad.addColorStop(0, '#C88D55');
+    boardGrad.addColorStop(1, '#9E6633');
+    ctx.fillStyle = boardGrad;
+    ctx.strokeStyle = '#6E421C';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(sh.x, sh.y, sh.w, sh.h, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // 台の上面ハイライト縁
+    ctx.strokeStyle = 'rgba(255, 232, 195, 0.42)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sh.x + 14, sh.y + 4);
+    ctx.lineTo(sh.x + sh.w - 14, sh.y + 4);
+    ctx.stroke();
+
+    // 粉袋エリアと口金エリアの仕切り木桟
+    const dividerX = layout.nozzles[0].x - layout.nozzles[0].r * 1.85;
+    ctx.strokeStyle = 'rgba(90, 50, 18, 0.55)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(dividerX, sh.y + 10);
+    ctx.lineTo(dividerX, sh.y + sh.h - 10);
+    ctx.stroke();
+    ctx.restore();
+
+    // 横一列に並んだ7つの粉袋
+    for (let i = 0; i < POWDERS.length; i++) {
+      const p = POWDERS[i];
+      const b = layout.bags[i];
+      const unlocked = i < unlockedCount;
+      const isSelected = selectedColor === i;
+      const isNextUnlock = i === unlockedCount;
+
+      const idleSway = Math.sin(worldTime * 2.0 + b.wobble) * 0.045;
+      const shakeRot = b.shake ? Math.sin(b.shake * 28) * 0.18 : 0;
+      const jumpY = b.jump ? -Math.sin(b.jump * Math.PI) * 12 * UI_SCALE : 0;
+      const scale = isSelected ? 1.14 : 1.0;
+
+      ctx.save();
+      ctx.translate(b.x, b.y + jumpY);
+      ctx.rotate(idleSway + shakeRot);
+      ctx.scale(scale, scale);
+
+      if (unlocked) {
+        // 選択中の明るい光背リング
+        if (isSelected) {
+          ctx.fillStyle = '#FFF59D';
+          ctx.beginPath();
+          ctx.arc(0, 0, b.r * 1.24, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 袋の影
+        ctx.fillStyle = 'rgba(30, 14, 4, 0.28)';
+        ctx.beginPath();
+        ctx.ellipse(2, 5, b.r * 0.96, b.r * 0.86, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 開いた麻袋フォルム
+        ctx.fillStyle = '#E6C396';
+        ctx.strokeStyle = isSelected ? '#FF9F1C' : '#7C5129';
+        ctx.lineWidth = isSelected ? 3.5 : 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-b.r * 0.72, -b.r * 0.55);
+        ctx.quadraticCurveTo(-b.r * 1.06, b.r * 0.30, -b.r * 0.78, b.r * 0.85);
+        ctx.quadraticCurveTo(0, b.r * 1.02, b.r * 0.78, b.r * 0.85);
+        ctx.quadraticCurveTo(b.r * 1.06, b.r * 0.30, b.r * 0.72, -b.r * 0.55);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // 袋の折り返し襟
+        ctx.fillStyle = p.bag;
+        ctx.strokeStyle = p.rim;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(0, -b.r * 0.45, b.r * 0.82, b.r * 0.36, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // ★はっきり大きく見える鮮やかな色丸（粉の山＆正面の大きな色丸バッジ）
+        ctx.fillStyle = p.dot;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, b.r * 0.08, b.r * 0.62, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // 色丸の中のふんわり粉ハイライト
+        ctx.fillStyle = rgbStr(p.rgb);
+        ctx.beginPath();
+        ctx.arc(-b.r * 0.12, -b.r * 0.04, b.r * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // 未解放の粉袋（暗い丸にせず、口をリボンで結んだ明るい生成り袋として表示）
+        ctx.fillStyle = 'rgba(40, 20, 8, 0.20)';
+        ctx.beginPath();
+        ctx.ellipse(2, 4, b.r * 0.82, b.r * 0.74, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#D5B895';
+        ctx.strokeStyle = '#8C6843';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-b.r * 0.35, -b.r * 0.52);
+        ctx.quadraticCurveTo(-b.r * 0.90, b.r * 0.30, -b.r * 0.64, b.r * 0.78);
+        ctx.quadraticCurveTo(0, b.r * 0.92, b.r * 0.64, b.r * 0.78);
+        ctx.quadraticCurveTo(b.r * 0.90, b.r * 0.30, b.r * 0.35, -b.r * 0.52);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // 袋の上の結び目フリルとリボン（中に何色の粉が入っているかリボン色でほんのり予告）
+        ctx.fillStyle = '#E5CCA9';
+        ctx.beginPath();
+        ctx.moveTo(-b.r * 0.30, -b.r * 0.52);
+        ctx.lineTo(-b.r * 0.46, -b.r * 0.86);
+        ctx.lineTo(0, -b.r * 0.72);
+        ctx.lineTo(b.r * 0.46, -b.r * 0.86);
+        ctx.lineTo(b.r * 0.30, -b.r * 0.52);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = p.rim;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(-b.r * 0.38, -b.r * 0.50);
+        ctx.lineTo(b.r * 0.38, -b.r * 0.50);
+        ctx.stroke();
+
+        // 次に解放される袋には「あと何本完成で開くか」を3つの星ドットで表示（3本ごとにすぐ開く！）
+        if (isNextUnlock) {
+          const progressIn3 = completedChurros.length % 3;
+          for (let d = 0; d < 3; d++) {
+            const dx = (d - 1) * (b.r * 0.44);
+            const dy = b.r * 0.20;
+            const lit = d < progressIn3;
+            drawStarShape(dx, dy, b.r * 0.22, b.r * 0.10, 5, lit ? '#FFD43B' : 'rgba(110, 78, 48, 0.42)');
+          }
+        } else {
+          // その先の袋には色ヒントの小ワッペン
+          ctx.fillStyle = p.bag;
+          ctx.strokeStyle = p.rim;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(0, b.r * 0.18, b.r * 0.30, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // 同じ台の上の右端：太さ切替口金3つ（細・中・太）
+    for (let i = 0; i < layout.nozzles.length; i++) {
+      const nz = layout.nozzles[i];
+      const active = selectedNozzle === i;
+      ctx.save();
+      ctx.translate(nz.x, nz.y);
+      ctx.fillStyle = active ? '#FFF3B0' : '#7A4F2B';
+      ctx.strokeStyle = active ? '#F59E0B' : '#E8C59B';
+      ctx.lineWidth = active ? 3.2 : 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, nz.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const starR = nz.r * 0.46 * NOZZLE_SIZES[i].labelScale;
+      drawStarCap(0, 0, starR, rgbStr(POWDERS[selectedColor].rgb), '#4A2E16', worldTime * 0.4);
+      ctx.restore();
+    }
+  }
+
+  // 左上の絞り袋ホルダーと待機中の大きな不透明絞り袋
+  function drawRestingPipingBagStand() {
+    const bs = layout.bagStand;
+
+    // 木製の丸い絞り袋ホルダー台座
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 10, 4, 0.32)';
+    ctx.beginPath();
+    ctx.arc(bs.x + 3, bs.y + 5, bs.r * 0.96, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#B87B44';
+    ctx.strokeStyle = '#6E421C';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(bs.x, bs.y, bs.r * 0.92, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#FFF4DC';
+    ctx.beginPath();
+    ctx.arc(bs.x, bs.y, bs.r * 0.66, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 今ドラッグで絞り袋を使っていないときは、このスタンドに大きな不透明の絞り袋が待機し、
+    // 先端から生地をぷっくり覗かせながらふわふわ揺れて「これで描くよ！」と示す
+    const usingBag = pointer.active && (pointer.mode === 'draw' || pointer.mode === 'carry_bag');
+    if (!usingBag) {
+      const bobX = Math.sin(worldTime * 2.1) * 4 * UI_SCALE;
+      const bobY = Math.cos(worldTime * 2.5) * 5 * UI_SCALE;
+      // 先端が鍋の油の方（右下方向）を向くように角度 2.45 rad で配置
+      drawPipingBag(
+        bs.x + 22 * UI_SCALE + bobX,
+        bs.y + 18 * UI_SCALE + bobY,
+        selectedColor,
+        selectedNozzle,
+        { angle: -2.42, scaleMul: 1.42, squeezing: false }
+      );
+    }
+  }
+
+  // =========================================================
+  // 右側ステーション＆修正1（コンパクトな木の台の上に丸い皿が並ぶコレクション棚）
+  // =========================================================
+  function drawRightStations() {
+    const { rack, sugarDish, collectionShelf, burnTray } = layout;
+
+    // -----------------------------------------
+    // 1. 右上：油切り網
+    // -----------------------------------------
+    const draggingFromPot = pointer.active && pointer.mode === 'grab_pot' && pointer.movedDist > 18;
+    ctx.save();
+    ctx.fillStyle = 'rgba(25, 12, 4, 0.35)';
+    ctx.beginPath();
+    ctx.roundRect(rack.x + 4, rack.y + 6, rack.w, rack.h, 14);
+    ctx.fill();
+
+    ctx.fillStyle = '#B8C2CC';
+    ctx.strokeStyle = draggingFromPot ? '#FFE066' : '#E2E8F0';
+    ctx.lineWidth = draggingFromPot ? 4 : 2.5;
+    ctx.beginPath();
+    ctx.roundRect(rack.x, rack.y, rack.w, rack.h, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#7E8894';
+    ctx.beginPath();
+    ctx.roundRect(rack.x + 8, rack.y + 8, rack.w - 16, rack.h - 16, 9);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(235, 242, 250, 0.62)';
+    ctx.lineWidth = 1.4;
+    const stepX = 16 * UI_SCALE;
+    const stepY = 16 * UI_SCALE;
+    ctx.beginPath();
+    for (let gx = rack.x + 14; gx < rack.x + rack.w - 10; gx += stepX) {
+      ctx.moveTo(gx, rack.y + 10);
+      ctx.lineTo(gx, rack.y + rack.h - 10);
+    }
+    for (let gy = rack.y + 14; gy < rack.y + rack.h - 10; gy += stepY) {
+      ctx.moveTo(rack.x + 10, gy);
+      ctx.lineTo(rack.x + rack.w - 10, gy);
+    }
+    ctx.stroke();
+
+    for (const ch of rackChurros) {
+      if (ch.isDragging) continue;
+      drawChurro(ch, { scale: ch.rackScale || 0.68 });
+    }
+    ctx.restore();
+
+    // -----------------------------------------
+    // 2. 右中：キラキラ砂糖の皿
+    // -----------------------------------------
+    const highlightSugar = (pointer.active && pointer.mode === 'grab_rack') || (sugarDishChurro !== null);
+    ctx.save();
+    ctx.fillStyle = 'rgba(25, 12, 4, 0.32)';
+    ctx.beginPath();
+    ctx.arc(sugarDish.x + 4, sugarDish.y + 6, sugarDish.r * 1.03, 0, Math.PI * 2);
+    ctx.fill();
+
+    const dishGrad = ctx.createRadialGradient(
+      sugarDish.x - sugarDish.r * 0.2, sugarDish.y - sugarDish.r * 0.2, sugarDish.r * 0.2,
+      sugarDish.x, sugarDish.y, sugarDish.r
+    );
+    dishGrad.addColorStop(0, '#FFFDF9');
+    dishGrad.addColorStop(0.78, '#EAE2D6');
+    dishGrad.addColorStop(1, '#C9BFB0');
+    ctx.fillStyle = dishGrad;
+    ctx.strokeStyle = highlightSugar ? '#FFE066' : '#85A8BA';
+    ctx.lineWidth = highlightSugar ? 4 : 3;
+    ctx.beginPath();
+    ctx.arc(sugarDish.x, sugarDish.y, sugarDish.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const pileBonus = Math.min(0.22, sugarPileLevel / 1800);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(sugarDish.x, sugarDish.y, sugarDish.r * (0.72 + pileBonus), 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < dishSugarCrystals.length; i++) {
+      const c = dishSugarCrystals[i];
+      const tw = 0.55 + 0.45 * Math.sin(worldTime * 5.2 + c.twinkle);
+      const sx = sugarDish.x + c.ax * sugarDish.r * (0.82 + pileBonus * 0.4);
+      const sy = sugarDish.y + c.ay * sugarDish.r * (0.82 + pileBonus * 0.4);
+      ctx.fillStyle = c.hue >= 0
+        ? `hsla(${c.hue}, 88%, 76%, ${tw})`
+        : `rgba(225, 240, 255, ${tw})`;
+      ctx.fillRect(sx, sy, c.size, c.size);
+    }
+
+    const ringStars = Math.min(16, Math.floor(sugarPileLevel / 35));
+    for (let i = 0; i < ringStars; i++) {
+      const a = -Math.PI / 2 + (i / 16) * Math.PI * 2;
+      const rx = sugarDish.x + Math.cos(a) * (sugarDish.r * 0.90);
+      const ry = sugarDish.y + Math.sin(a) * (sugarDish.r * 0.90);
+      drawStarShape(rx, ry, 5 * UI_SCALE, 2.2 * UI_SCALE, 4, '#FFD43B');
+    }
+
+    if (sugarDishChurro) {
+      drawChurro(sugarDishChurro, { scale: sugarDishChurro.displayScale || 0.72 });
+      if (pointer.mode !== 'roll_sugar') {
+        const ga = worldTime * 4.5;
+        const gx = sugarDish.x + Math.cos(ga) * sugarDish.r * 0.42;
+        const gy = sugarDish.y + Math.sin(ga) * sugarDish.r * 0.32;
+        ctx.fillStyle = 'rgba(255, 230, 100, 0.92)';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 7 * UI_SCALE, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // -----------------------------------------
+    // 3. 修正1：右下はコンパクトな「木の台の上に丸い皿が6枚並ぶ棚」
+    // 白い大パネルを無くし、最初から可愛いお皿が並んでいるので完成皿だと直感的に分かる
+    // -----------------------------------------
+    ctx.save();
+    ctx.fillStyle = 'rgba(22, 10, 3, 0.38)';
+    ctx.beginPath();
+    ctx.roundRect(collectionShelf.x + 4, collectionShelf.y + 6, collectionShelf.w, collectionShelf.h, 14);
+    ctx.fill();
+
+    // 温かみのある木製二段飾り台
+    const standGrad = ctx.createLinearGradient(
+      collectionShelf.x, collectionShelf.y,
+      collectionShelf.x, collectionShelf.y + collectionShelf.h
+    );
+    standGrad.addColorStop(0, '#A86834');
+    standGrad.addColorStop(0.5, '#8F5426');
+    standGrad.addColorStop(1, '#75421B');
+    ctx.fillStyle = standGrad;
+    ctx.strokeStyle = '#593011';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(collectionShelf.x, collectionShelf.y, collectionShelf.w, collectionShelf.h, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // 上段と下段を分ける木の棚桟
+    const midShelfY = collectionShelf.y + collectionShelf.h * 0.50;
+    ctx.fillStyle = 'rgba(65, 32, 10, 0.45)';
+    ctx.fillRect(collectionShelf.x + 6, midShelfY - 2, collectionShelf.w - 12, 6);
+    ctx.strokeStyle = 'rgba(235, 185, 130, 0.38)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(collectionShelf.x + 8, midShelfY - 2);
+    ctx.lineTo(collectionShelf.x + collectionShelf.w - 8, midShelfY - 2);
+    ctx.stroke();
+
+    // 木の台の上に並ぶ6枚の丸い陶器皿
+    const plates = collectionShelf.plates;
+    for (let pIdx = 0; pIdx < plates.length; pIdx++) {
+      const pl = plates[pIdx];
+
+      // お皿の落ち影
+      ctx.fillStyle = 'rgba(30, 14, 4, 0.32)';
+      ctx.beginPath();
+      ctx.arc(pl.x + 2, pl.y + 3, pl.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      // お皿本体（クリーム色＋青い絵付けライン）
+      ctx.fillStyle = '#FFF9EE';
+      ctx.strokeStyle = '#D6C5AE';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pl.x, pl.y, pl.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // お皿の内リム模様（空のお皿でも「チュロスを乗せるお皿」だと一目で分かる）
+      ctx.strokeStyle = pIdx < 3 ? 'rgba(224, 132, 68, 0.55)' : 'rgba(110, 168, 196, 0.55)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(pl.x, pl.y, pl.r * 0.74, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // このお皿に乗っている完成チュロス（7本目以降は各皿に少しずつ重なって山盛りになっていく）
+      for (let cIdx = pIdx; cIdx < completedChurros.length; cIdx += plates.length) {
+        const ch = completedChurros[cIdx];
+        const stackLayer = Math.floor(cIdx / plates.length);
+        const offsetAngle = stackLayer * 1.1;
+        const ox = stackLayer > 0 ? Math.cos(offsetAngle) * 3.5 * UI_SCALE : 0;
+        const oy = stackLayer > 0 ? Math.sin(offsetAngle) * 3.0 * UI_SCALE - stackLayer * 2 * UI_SCALE : 0;
+
+        const fitScale = Math.min(
+          (pl.r * 1.58) / ch.spanW,
+          (pl.r * 1.58) / ch.spanH,
+          0.52
+        );
+        const bounceScale = 1 + (ch.bounce ? Math.sin(ch.bounce * Math.PI) * 0.25 : 0);
+        drawChurro(ch, {
+          x: pl.x + ox,
+          y: pl.y + oy,
+          scale: fitScale * bounceScale
+        });
+      }
+    }
+
+    // 次の段階進行（3本ごと）を示す小さな星ランプ3つを棚の上縁に配置
+    const mod3 = completedChurros.length % 3;
+    for (let s = 0; s < 3; s++) {
+      const sx = collectionShelf.x + collectionShelf.w * (0.38 + s * 0.12);
+      const sy = collectionShelf.y - 8 * UI_SCALE;
+      const lit = s < mod3 || (completedChurros.length > 0 && mod3 === 0 && (worldTime % 1 < 0.5));
+      drawStarShape(sx, sy, 7 * UI_SCALE, 3.2 * UI_SCALE, 5, lit ? '#FFE066' : 'rgba(70, 40, 18, 0.55)');
+    }
+
+    ctx.restore();
+
+    // -----------------------------------------
+    // 4. 焦がした本数の黒い星トレイ
+    // -----------------------------------------
+    if (burntStars.length > 0) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(28, 18, 14, 0.68)';
+      ctx.strokeStyle = 'rgba(195, 165, 140, 0.5)';
+      ctx.lineWidth = 2;
+      const trayW = Math.min(W * 0.22, burnTray.r * 1.6 + burntStars.length * 14 * UI_SCALE);
+      ctx.beginPath();
+      ctx.roundRect(burnTray.x - burnTray.r * 0.8, burnTray.y - burnTray.r * 0.72, trayW, burnTray.r * 1.44, burnTray.r * 0.7);
+      ctx.fill();
+      ctx.stroke();
+
+      for (let i = 0; i < burntStars.length; i++) {
+        const st = burntStars[i];
+        const targetX = burnTray.x - burnTray.r * 0.15 + Math.min(i, 9) * 14 * UI_SCALE;
+        const targetY = burnTray.y + Math.sin(worldTime * 3 + st.wobble) * 2;
+        const sx = lerp(st.x, targetX, st.flyT);
+        const sy = lerp(st.y, targetY, st.flyT) - Math.sin(st.flyT * Math.PI) * 60;
+        const sr = 10.5 * UI_SCALE;
+        drawStarShape(sx, sy, sr, sr * 0.48, 5, '#262120');
+        drawStarShape(sx, sy, sr * 0.75, sr * 0.36, 5, '#463E3C');
+      }
+      ctx.restore();
+    }
+  }
+
+  // 無操作時に「油の上でハートを描くとその形のまま揚がる」と直感で伝わるガイド線（絞り袋本体は完全不透明！）
+  function drawIdleHeartGuide() {
+    if (completedChurros.length > 0 || fryingChurros.length > 0 || pointer.active || idleTime < 1.8) return;
+
+    const cycleT = ((idleTime - 1.8) * 0.42) % 1.35;
+    if (cycleT > 1.0) return;
+
+    const r = layout.potInnerR * 0.34;
+    const pts = [];
+    const steps = Math.max(2, Math.floor(cycleT * 48));
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      const hx = layout.potX + r * 0.95 * Math.pow(Math.sin(a), 3);
+      const hy = layout.potY - r * (0.78 * Math.cos(a) - 0.30 * Math.cos(2 * a) - 0.12 * Math.cos(3 * a));
+      pts.push({ x: hx, y: hy });
+    }
+
+    // 描かれるハート点線ガイド
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 250, 225, 0.72)';
+    ctx.lineWidth = 10 * UI_SCALE;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([10, 12]);
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      if (i === 0) ctx.moveTo(pts[i].x, pts[i].y);
+      else ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // ガイド先端を動く絞り袋は半透明にせず、大きく完全不透明でくっきり見せる
+    const tip = pts[pts.length - 1];
+    drawPipingBag(tip.x, tip.y, selectedColor, selectedNozzle, {
+      angle: -0.72,
+      scaleMul: 1.45,
+      squeezing: true,
+      pulse: worldTime * 14
+    });
+  }
+
+  function render() {
+    const env = getStageEnvironment(timeStageLerp);
+
+    // 1. 背景（完成3本ごとに 昼→夕方→夜 と進む空）と12個の揺れる屋台提灯
+    drawBackgroundAndLanterns(env);
+
+    // 2. 大鍋とぐつぐつ泡立つ油・描いた形のまま揚がるチュロス
+    drawGreatOilPot(env);
+
+    // 3. 鍋の外の下の台に横一列で並んだ7色粉袋（最初3色は鮮やか色丸）と口金
+    drawHorizontalPowderShelf();
+
+    // 4. 左上の絞り袋スタンド＆大きな不透明の待機絞り袋
+    drawRestingPipingBagStand();
+
+    // 5. 右の油切り網・砂糖皿・コンパクトな木の台と6枚の完成皿・黒星トレイ
+    drawRightStations();
+
+    // 6. 鍋から立ち上る湯気と焦げの煙
+    for (const s of steams) {
+      const t = s.life / s.maxLife;
+      const alpha = Math.sin(t * Math.PI) * (s.dark ? 0.55 : 0.20);
+      ctx.fillStyle = s.dark
+        ? `rgba(55, 48, 46, ${alpha})`
+        : `rgba(255, 252, 245, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 7. いま絞り袋を運んでいる、または油の上に描いている最中の生生地＆大きな不透明絞り袋
+    if (pointer.active && pointer.mode === 'carry_bag') {
+      drawPipingBag(pointer.x, pointer.y, selectedColor, selectedNozzle, {
+        angle: -0.72,
+        scaleMul: 1.50,
+        squeezing: false
+      });
+    } else if (pointer.active && pointer.mode === 'draw') {
+      drawLiveDrawingPath(pointer.rawPoints, selectedColor);
+      drawPipingBag(pointer.x, pointer.y, selectedColor, selectedNozzle, {
+        angle: -0.72,
+        scaleMul: 1.50,
+        squeezing: true,
+        pulse: worldTime * 18
+      });
+    }
+
+    // 8. ドラッグして持ち上げている最中のチュロス（最前面）
+    if (pointer.active && (pointer.mode === 'grab_pot' || pointer.mode === 'grab_rack') && pointer.targetChurro && pointer.targetChurro.isDragging) {
+      const ch = pointer.targetChurro;
+      drawChurro(ch, {
+        x: ch.dragX,
+        y: ch.dragY,
+        scale: pointer.mode === 'grab_rack' ? 0.76 : 0.92
+      });
+    }
+
+    // 9. キラキラパーティクル
+    for (const p of particles) {
+      const alpha = clamp(p.life / p.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (p.star) {
+        drawStarShape(p.x, p.y, p.size, p.size * 0.45, 5, p.color);
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 10. 初回無操作時のお手本ハート絞り動き（完全不透明の大きな絞り袋）
+    drawIdleHeartGuide();
+  }
+
+  // =========================================================
+  // メインループ
+  // =========================================================
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
