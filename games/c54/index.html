@@ -1,0 +1,2422 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>下はうちです</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #fff8e7;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Logical coordinate system tailored for iPad landscape
+  const VW = 1200;
+  const VH = 800;
+  const RING_BAR_W = 56;          // Thin, bright right-side ring record bar
+  const PLAY_W = VW - RING_BAR_W; // 1144px wide active scene (nothing clipped)
+
+  // Vertical layout bounds
+  const SKY_BOTTOM = 128;
+  const STREET_TOP = 128;
+  const STREET_BOTTOM = 382;
+  const DIVIDER_TOP = 382;
+  const DIVIDER_BOTTOM = 414;
+  const ROOM_TOP = 414;
+  const ROOM_FLOOR = 770;
+  const ROOM_LEFT = 34;
+  const ROOM_RIGHT = PLAY_W - 30;
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = Math.max(1, Math.floor(w * dpr));
+    canvas.height = Math.max(1, Math.floor(h * dpr));
+    viewScale = Math.min(w / VW, h / VH);
+    viewOffsetX = (w - VW * viewScale) * 0.5;
+    viewOffsetY = (h - VH * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Procedural Web Audio sound effects (zero external resources)
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playTone(freqStart, freqEnd, duration, type = 'sine', gainVal = 0.13, delay = 0) {
+    if (!audioCtx) return;
+    try {
+      const t0 = audioCtx.currentTime + delay;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, freqStart), t0);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t0 + duration);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(gainVal, t0 + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.02);
+    } catch (_) {}
+  }
+
+  function sfxSwallow(tier) {
+    const base = [540, 390, 250, 165][tier - 1] || 400;
+    playTone(base, base * 1.65, 0.14, 'sine', 0.14);
+    playTone(base * 1.35, base * 0.52, 0.22, 'triangle', 0.11, 0.05);
+  }
+
+  function sfxTooBig() {
+    playTone(155, 96, 0.1, 'triangle', 0.09);
+  }
+
+  function sfxRingEarned(stageUp) {
+    const notes = stageUp ? [523, 659, 784, 1046, 1318] : [587, 784, 988];
+    notes.forEach((n, i) => {
+      playTone(n, n * 1.02, 0.22, 'triangle', stageUp ? 0.16 : 0.12, i * 0.065);
+    });
+  }
+
+  function sfxWindowPop() {
+    playTone(320, 740, 0.16, 'triangle', 0.15);
+    playTone(620, 960, 0.18, 'sine', 0.12, 0.08);
+  }
+
+  function sfxCeilingBump() {
+    playTone(140, 62, 0.2, 'triangle', 0.16);
+    playTone(880, 660, 0.15, 'sine', 0.08, 0.05);
+  }
+
+  function sfxThud(mass) {
+    const f = Math.max(52, 168 - mass * 6.5);
+    playTone(f, f * 0.48, 0.12, 'sine', Math.min(0.15, 0.06 + mass * 0.007));
+  }
+
+  function sfxCrunch() {
+    playTone(128, 56, 0.15, 'sawtooth', 0.065);
+  }
+
+  function sfxFanfare() {
+    const melody = [523, 659, 784, 1046, 784, 1046];
+    const times = [0, 0.12, 0.24, 0.36, 0.54, 0.68];
+    melody.forEach((n, i) => {
+      playTone(n, n * 1.01, i === 5 ? 0.48 : 0.18, 'triangle', 0.15, times[i]);
+    });
+  }
+
+  // Fast, clear progression thresholds
+  // Street points total = 24*1 + 14*3 + 5*9 + 4*14 = 167
+  const RING_THRESHOLDS = [3, 6, 12, 18, 24, 38, 56, 84, 120, 158];
+  const STAGE_RING_INDEX = { 2: 2, 3: 5, 4: 7 }; // Ring #2 -> Stage 2, Ring #5 -> Stage 3, Ring #7 -> Stage 4
+
+  function getTargetHoleRadius(ringsCount, stage) {
+    const stageBase = [0, 38, 62, 90, 122][stage];
+    return stageBase + ringsCount * 1.7;
+  }
+
+  // Game state variables
+  let hole = null;
+  let streetItems = [];
+  let roomItems = [];
+  let furniture = [];
+  let roomWindows = [];
+  let ceilingLamp = null;
+  let ceilingReached = false;
+  let ceilingCreakPulse = 0;
+
+  let flyingRings = [];
+  let collectedRings = [];
+  let badgePop = { 1: 1, 2: 0, 3: 0, 4: 0 };
+  let particles = [];
+  let holeWaves = [];
+  let confetti = [];
+  let stars = [];
+  let clouds = [];
+
+  let totalScore = 0;
+  let landedScore = 0;
+  let maxTotalScore = 167;
+  let ringsEarned = 0;
+  let holeStage = 1;
+  let mountainPeakY = ROOM_FLOOR;
+  let hasDraggedOnce = false;
+  let gameCleared = false;
+  let clearTimer = 0;
+  let replayButton = { x: PLAY_W * 0.5, y: 255, r: 46, scale: 0 };
+  let clockTime = 0;
+
+  // Decorative sky stars & clouds
+  for (let i = 0; i < 60; i++) {
+    stars.push({
+      x: Math.random() * (PLAY_W + 240) - 120,
+      y: 10 + Math.random() * (SKY_BOTTOM - 20),
+      r: 1.3 + Math.random() * 2.2,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+  for (let i = 0; i < 5; i++) {
+    clouds.push({
+      x: i * 250 + 50,
+      y: 26 + (i % 3) * 24,
+      s: 0.72 + (i % 2) * 0.28,
+      speed: 9 + (i % 3) * 4
+    });
+  }
+
+  function createRoomWindows() {
+    // Two large bedroom windows that pop open and spill objects outward as the pile grows!
+    return [
+      { cx: 326, cy: 534, w: 158, h: 124, open: 0, targetOpen: 0, popped: false, spillItems: [] },
+      { cx: 794, cy: 534, w: 158, h: 124, open: 0, targetOpen: 0, popped: false, spillItems: [] }
+    ];
+  }
+
+  function createFurniture() {
+    // 10 room furniture items (>= 8 mandatory), positioned to get visibly crushed & buried
+    return [
+      { type: 'bookshelf', x: 92,   w: 86,  h: 162, squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'toybox',    x: 196,  w: 70,  h: 56,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'plant',     x: 278,  w: 48,  h: 84,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'bed',       x: 424,  w: 196, h: 82,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'teddy',     x: 546,  w: 42,  h: 48,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'cushion',   x: 612,  w: 60,  h: 25,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'desk',      x: 734,  w: 132, h: 88,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'chair',     x: 830,  w: 56,  h: 76,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'tv',        x: 944,  w: 112, h: 90,  squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 },
+      { type: 'floorlamp', x: 1054, w: 46,  h: 148, squish: 0, targetSquish: 0, tilt: 0, dustCooldown: 0 }
+    ];
+  }
+
+  function createStreetItems() {
+    const items = [];
+    let idCounter = 1;
+
+    function addItem(type, tier, x, y, colorVariant = 0) {
+      // Chunky roomR & roomScale so dropped objects truly heap into a floor-to-ceiling mountain!
+      const specs = {
+        // 24 Small items (tier 1)
+        cone:    { hitR: 16, roomR: 23, roomScale: 1.32, w: 24, h: 28, pts: 1,  mass: 1.1 },
+        flower:  { hitR: 16, roomR: 23, roomScale: 1.32, w: 24, h: 28, pts: 1,  mass: 1.1 },
+        ball:    { hitR: 15, roomR: 22, roomScale: 1.35, w: 24, h: 24, pts: 1,  mass: 1.0 },
+        trash:   { hitR: 17, roomR: 24, roomScale: 1.30, w: 24, h: 30, pts: 1,  mass: 1.3 },
+        hydrant: { hitR: 16, roomR: 24, roomScale: 1.30, w: 24, h: 30, pts: 1,  mass: 1.5 },
+        post:    { hitR: 17, roomR: 25, roomScale: 1.28, w: 26, h: 34, pts: 1,  mass: 1.4 },
+        duck:    { hitR: 15, roomR: 22, roomScale: 1.38, w: 24, h: 22, pts: 1,  mass: 0.9 },
+        bush:    { hitR: 18, roomR: 25, roomScale: 1.28, w: 32, h: 26, pts: 1,  mass: 1.2 },
+        // 14 Medium items (tier 2)
+        vending: { hitR: 29, roomR: 41, roomScale: 1.22, w: 46, h: 66, pts: 3,  mass: 4.5 },
+        bike:    { hitR: 27, roomR: 37, roomScale: 1.24, w: 54, h: 38, pts: 3,  mass: 3.0 },
+        bench:   { hitR: 28, roomR: 37, roomScale: 1.24, w: 58, h: 34, pts: 3,  mass: 3.2 },
+        lamp:    { hitR: 26, roomR: 38, roomScale: 1.18, w: 28, h: 74, pts: 3,  mass: 3.4 },
+        // 5 Large vehicles (tier 3)
+        car:     { hitR: 42, roomR: 56, roomScale: 1.20, w: 88, h: 48, pts: 9,  mass: 8.8 },
+        van:     { hitR: 45, roomR: 59, roomScale: 1.18, w: 96, h: 54, pts: 9,  mass: 9.8 },
+        truck:   { hitR: 48, roomR: 62, roomScale: 1.18, w: 106,h: 58, pts: 9,  mass: 10.8 },
+        bus:     { hitR: 50, roomR: 64, roomScale: 1.18, w: 112,h: 58, pts: 9,  mass: 11.5 },
+        // 4 Giant buildings (tier 4)
+        house:   { hitR: 60, roomR: 76, roomScale: 1.20, w: 114,h: 98, pts: 14, mass: 16.5 },
+        house2:  { hitR: 62, roomR: 78, roomScale: 1.18, w: 110,h: 108,pts: 14, mass: 17.5 },
+        shop:    { hitR: 62, roomR: 77, roomScale: 1.18, w: 116,h: 96, pts: 14, mass: 17.0 }
+      }[type];
+
+      items.push({
+        id: idCounter++,
+        type,
+        tier,
+        x,
+        y,
+        w: specs.w,
+        h: specs.h,
+        hitR: specs.hitR,
+        roomR: specs.roomR,
+        roomScale: specs.roomScale,
+        pts: specs.pts,
+        mass: specs.mass,
+        variant: colorVariant,
+        state: 'idle',
+        swallowT: 0,
+        swallowStartX: x,
+        swallowStartY: y,
+        leanAngle: 0,
+        wobble: 0,
+        wobbleCooldown: 0,
+        hopT: 0
+      });
+    }
+
+    // All items placed strictly inside 60..1080 (well clear of PLAY_W = 1144 so nothing ever clips!)
+    // 4 Giant Houses / Shop (tier 4)
+    addItem('house',  4, 145, 178, 0);
+    addItem('house2', 4, 405, 176, 1);
+    addItem('shop',   4, 685, 180, 0);
+    addItem('house',  4, 965, 178, 2);
+
+    // 5 Large Vehicles (tier 3)
+    addItem('car',   3, 175, 276, 0);
+    addItem('van',   3, 380, 312, 1);
+    addItem('truck', 3, 590, 272, 0);
+    addItem('car',   3, 795, 314, 2);
+    addItem('bus',   3, 985, 278, 0);
+
+    // 14 Medium Items (tier 2)
+    addItem('vending', 2, 270, 192, 0);
+    addItem('vending', 2, 540, 192, 1);
+    addItem('vending', 2, 825, 192, 2);
+    addItem('vending', 2, 1072,198, 0);
+
+    addItem('lamp',    2, 68,  198, 0);
+    addItem('lamp',    2, 488, 202, 0);
+    addItem('lamp',    2, 882, 200, 0);
+
+    addItem('bike',    2, 118, 242, 0);
+    addItem('bike',    2, 320, 248, 1);
+    addItem('bike',    2, 680, 244, 2);
+    addItem('bike',    2, 900, 344, 0);
+
+    addItem('bench',   2, 232, 352, 0);
+    addItem('bench',   2, 524, 354, 0);
+    addItem('bench',   2, 752, 352, 0);
+
+    // 24 Small Items (tier 1)
+    const smallDefs = [
+      ['cone', 284, 286, 0], ['cone', 478, 294, 0], ['cone', 706, 292, 0],
+      ['flower', 94, 352, 0], ['flower', 340, 358, 1], ['flower', 632, 356, 2],
+      ['ball', 162, 346, 0], ['ball', 442, 350, 1], ['ball', 834, 358, 2],
+      ['trash', 236, 208, 0], ['trash', 596, 208, 1], ['trash', 915, 212, 0],
+      ['hydrant', 64, 288, 0], ['hydrant', 436, 236, 0], ['hydrant', 1044, 336, 0],
+      ['post', 350, 208, 0], ['post', 774, 210, 0], ['post', 980, 354, 0],
+      ['duck', 132, 314, 0], ['duck', 570, 322, 0], ['duck', 662, 328, 0],
+      ['bush', 62, 238, 0], ['bush', 634, 232, 1], ['bush', 1066, 258, 0]
+    ];
+    smallDefs.forEach(([t, x, y, v]) => addItem(t, 1, x, y, v));
+
+    return items;
+  }
+
+  function resetGame() {
+    hole = {
+      x: PLAY_W * 0.5,
+      y: 324,
+      r: 38,
+      targetR: 38
+    };
+    streetItems = createStreetItems();
+    roomItems = [];
+    furniture = createFurniture();
+    roomWindows = createRoomWindows();
+    ceilingLamp = { x: 560, angle: 0, vAngle: 0, bumped: false };
+    ceilingReached = false;
+    ceilingCreakPulse = 0;
+
+    flyingRings = [];
+    collectedRings = [];
+    badgePop = { 1: 1, 2: 0, 3: 0, 4: 0 };
+    particles = [];
+    holeWaves = [];
+    confetti = [];
+
+    totalScore = 0;
+    landedScore = 0;
+    ringsEarned = 0;
+    holeStage = 1;
+    mountainPeakY = ROOM_FLOOR;
+    gameCleared = false;
+    clearTimer = 0;
+    replayButton.scale = 0;
+
+    maxTotalScore = streetItems.reduce((acc, it) => acc + it.pts, 0);
+  }
+
+  resetGame();
+
+  // Drag-only pointer controls
+  let dragging = false;
+  let activePointerId = null;
+  let dragOffsetX = 0;
+  let dragOffsetY = 0;
+  let targetPointerX = hole.x;
+  let targetPointerY = hole.y;
+
+  function toVirtualCoords(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function handleDown(clientX, clientY, id) {
+    ensureAudio();
+    const p = toVirtualCoords(clientX, clientY);
+
+    if (gameCleared && replayButton.scale > 0.5) {
+      const dx = p.x - replayButton.x;
+      const dy = p.y - replayButton.y;
+      if (Math.hypot(dx, dy) <= replayButton.r * 1.35) {
+        playTone(660, 880, 0.16, 'triangle', 0.15);
+        resetGame();
+        return;
+      }
+    }
+
+    dragging = true;
+    activePointerId = id;
+    hasDraggedOnce = true;
+
+    const dist = Math.hypot(p.x - hole.x, p.y - hole.y);
+    if (dist <= hole.r * 1.8) {
+      dragOffsetX = hole.x - p.x;
+      dragOffsetY = hole.y - p.y;
+    } else {
+      dragOffsetX = 0;
+      dragOffsetY = 0;
+    }
+    targetPointerX = p.x + dragOffsetX;
+    targetPointerY = p.y + dragOffsetY;
+  }
+
+  function handleMove(clientX, clientY, id) {
+    if (!dragging || (activePointerId !== null && id !== activePointerId)) return;
+    const p = toVirtualCoords(clientX, clientY);
+    targetPointerX = p.x + dragOffsetX;
+    targetPointerY = p.y + dragOffsetY;
+  }
+
+  function handleUp(id) {
+    if (activePointerId !== null && id !== activePointerId) return;
+    dragging = false;
+    activePointerId = null;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    canvas.setPointerCapture?.(e.pointerId);
+    handleDown(e.clientX, e.clientY, e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    handleMove(e.clientX, e.clientY, e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointerup', (e) => {
+    e.preventDefault();
+    handleUp(e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointercancel', (e) => {
+    handleUp(e.pointerId);
+  }, { passive: false });
+
+  document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  function spawnDust(x, y, count = 6, color = 'rgba(218, 200, 176, 0.8)') {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.PI + (Math.random() - 0.5) * Math.PI;
+      const spd = 25 + Math.random() * 70;
+      particles.push({
+        x: x + (Math.random() - 0.5) * 32,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 12,
+        r: 5 + Math.random() * 8,
+        life: 1,
+        decay: 1.5 + Math.random() * 0.8,
+        color
+      });
+    }
+  }
+
+  function spawnSparkles(x, y, count = 12) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.35;
+      const spd = 55 + Math.random() * 115;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        r: 3.5 + Math.random() * 4.5,
+        life: 1,
+        decay: 1.35 + Math.random() * 0.6,
+        color: i % 2 === 0 ? '#ffb300' : '#fff59d'
+      });
+    }
+  }
+
+  // Ring slot Y on the thin bright right-side golden pole
+  function getRingSlotY(slotIdx) {
+    return VH - 66 - slotIdx * 58;
+  }
+
+  function checkRingProgress() {
+    while (ringsEarned < RING_THRESHOLDS.length && totalScore >= RING_THRESHOLDS[ringsEarned] - 0.001) {
+      ringsEarned++;
+      let stagedUp = false;
+      for (let st = 2; st <= 4; st++) {
+        if (STAGE_RING_INDEX[st] === ringsEarned && holeStage < st) {
+          holeStage = st;
+          stagedUp = true;
+          badgePop[st] = 1.6;
+        }
+      }
+      hole.targetR = getTargetHoleRadius(ringsEarned, holeStage);
+
+      holeWaves.push({
+        x: hole.x,
+        y: hole.y,
+        r: hole.r,
+        maxR: hole.targetR * (stagedUp ? 2.3 : 1.65),
+        life: 1
+      });
+      spawnSparkles(hole.x, hole.y, stagedUp ? 24 : 12);
+      sfxRingEarned(stagedUp);
+
+      if (stagedUp) {
+        streetItems.forEach((it) => {
+          if (it.state === 'idle' && it.tier === holeStage) {
+            it.hopT = 1.0;
+          }
+        });
+      }
+
+      const slotIndex = ringsEarned - 1;
+      const destX = PLAY_W + RING_BAR_W * 0.5;
+      const destY = getRingSlotY(slotIndex);
+      flyingRings.push({
+        startX: hole.x,
+        startY: hole.y,
+        x: hole.x,
+        y: hole.y,
+        destX,
+        destY,
+        r: Math.min(54, hole.r * 0.7),
+        t: 0,
+        slotIndex
+      });
+    }
+  }
+
+  function spawnInRoom(it) {
+    const margin = it.roomR + 10;
+    // Slight cohesive funnel toward room middle-zone while still following hole X so tall mountains build fast!
+    const roomMid = (ROOM_LEFT + ROOM_RIGHT) * 0.5;
+    const rawDropX = hole.x * 0.72 + roomMid * 0.28 + (Math.random() - 0.5) * 32;
+    const dropX = Math.max(ROOM_LEFT + margin, Math.min(ROOM_RIGHT - margin, rawDropX));
+    const dropY = ROOM_TOP + Math.min(34, it.roomR * 0.55);
+
+    roomItems.push({
+      type: it.type,
+      tier: it.tier,
+      variant: it.variant,
+      w: it.w * it.roomScale,
+      h: it.h * it.roomScale,
+      r: it.roomR,
+      pts: it.pts,
+      mass: it.mass,
+      x: dropX,
+      y: dropY,
+      vx: (Math.random() - 0.5) * 35,
+      vy: 150 + Math.random() * 45,
+      angle: it.leanAngle * 0.65 + (Math.random() - 0.5) * 0.45,
+      vAngle: (Math.random() - 0.5) * 2.4,
+      supported: 0,
+      spilledWin: -1,
+      hitSoundPlayed: false
+    });
+
+    landedScore = Math.min(maxTotalScore, landedScore + it.pts);
+  }
+
+  // Try adding swallowed item to a bedroom window's outward spill display when pile reaches window height!
+  function registerWindowSpill(win, winIdx, item) {
+    if (!win.popped) {
+      win.popped = true;
+      win.targetOpen = 1;
+      sfxWindowPop();
+      spawnSparkles(win.cx, win.cy, 14);
+    }
+    if (win.spillItems.length < 4 && item.spilledWin === -1 && item.tier <= 3) {
+      item.spilledWin = winIdx;
+      const slot = win.spillItems.length;
+      const offsets = [
+        { ox: -38, oy: 36, tilt: -0.45 },
+        { ox: 34,  oy: 34, tilt: 0.48 },
+        { ox: -20, oy: -4, tilt: -0.32 },
+        { ox: 24,  oy: -8, tilt: 0.36 }
+      ];
+      const off = offsets[slot];
+      win.spillItems.push({
+        type: item.type,
+        variant: item.variant,
+        w: Math.min(72, item.w * 0.88),
+        h: Math.min(68, item.h * 0.88),
+        ox: off.ox,
+        oy: off.oy,
+        tilt: off.tilt,
+        popScale: 0.1,
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+  }
+
+  function update(dt) {
+    clockTime += dt;
+
+    clouds.forEach((c) => {
+      c.x += c.speed * dt;
+      if (c.x > PLAY_W + 180) c.x = -180;
+    });
+
+    for (let st = 2; st <= 4; st++) {
+      if (badgePop[st] > 1) {
+        badgePop[st] = Math.max(1, badgePop[st] - dt * 2.2);
+      }
+    }
+
+    // Smooth hole movement inside street bounds
+    if (dragging) {
+      const minX = 54;
+      const maxX = PLAY_W - 54;
+      const minY = STREET_TOP + 28;
+      const maxY = STREET_BOTTOM - 22;
+      const clampedX = Math.max(minX, Math.min(maxX, targetPointerX));
+      const clampedY = Math.max(minY, Math.min(maxY, targetPointerY));
+      const lerp = 1 - Math.pow(0.0003, dt);
+      hole.x += (clampedX - hole.x) * lerp;
+      hole.y += (clampedY - hole.y) * lerp;
+    }
+
+    hole.r += (hole.targetR - hole.r) * Math.min(1, dt * 8.0);
+
+    // Street items interaction & leaning chain reaction
+    let remainingStreetCount = 0;
+    for (let i = 0; i < streetItems.length; i++) {
+      const it = streetItems[i];
+      if (it.state === 'gone') continue;
+      remainingStreetCount++;
+
+      if (it.wobble > 0) it.wobble = Math.max(0, it.wobble - dt * 3.2);
+      if (it.wobbleCooldown > 0) it.wobbleCooldown -= dt;
+      if (it.hopT > 0) it.hopT = Math.max(0, it.hopT - dt * 2.1);
+
+      if (it.state === 'idle') {
+        const dx = hole.x - it.x;
+        const dy = hole.y - it.y;
+        const dist = Math.hypot(dx, dy);
+        const swallowRange = hole.r + it.hitR * 0.56;
+        const pullRange = hole.r * 1.65 + it.hitR * 0.7;
+
+        if (it.tier <= holeStage) {
+          if (dist < pullRange && dist >= swallowRange) {
+            const pullFactor = 1 - (dist - swallowRange) / Math.max(1, pullRange - swallowRange);
+            const dir = dx >= 0 ? 1 : -1;
+            const targetLean = dir * pullFactor * 0.42;
+            it.leanAngle += (targetLean - it.leanAngle) * Math.min(1, dt * 11);
+            it.x += (dx / Math.max(1, dist)) * pullFactor * 52 * dt;
+            it.y += (dy / Math.max(1, dist)) * pullFactor * 52 * dt;
+          } else if (dist >= pullRange) {
+            it.leanAngle *= Math.pow(0.05, dt);
+          }
+
+          if (dist < swallowRange) {
+            it.state = 'swallowing';
+            it.swallowT = 0;
+            it.swallowStartX = it.x;
+            it.swallowStartY = it.y;
+            sfxSwallow(it.tier);
+          }
+        } else {
+          it.leanAngle *= Math.pow(0.05, dt);
+          if (dist < hole.r + it.hitR * 0.45 && it.wobbleCooldown <= 0) {
+            it.wobble = 1.0;
+            it.wobbleCooldown = 0.42;
+            sfxTooBig();
+          }
+        }
+      } else if (it.state === 'swallowing') {
+        const speed = it.tier >= 3 ? 2.0 : 2.7;
+        it.swallowT += dt * speed;
+        const t = Math.min(1, it.swallowT);
+        const ease = t * t;
+        it.x = it.swallowStartX + (hole.x - it.swallowStartX) * ease;
+        it.y = it.swallowStartY + (hole.y - it.swallowStartY) * ease;
+        const dir = hole.x >= it.swallowStartX ? 1 : -1;
+        it.leanAngle = dir * t * 1.2;
+
+        if (it.swallowT >= 1) {
+          it.state = 'gone';
+          totalScore += it.pts;
+          spawnInRoom(it);
+          checkRingProgress();
+        }
+      }
+    }
+
+    // Update flying Golden Rings
+    for (let i = flyingRings.length - 1; i >= 0; i--) {
+      const fr = flyingRings[i];
+      fr.t += dt * 1.55;
+      const t = Math.min(1, fr.t);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const arc = Math.sin(t * Math.PI) * -80;
+      fr.x = fr.startX + (fr.destX - fr.startX) * ease;
+      fr.y = fr.startY + (fr.destY - fr.startY) * ease + arc;
+      fr.r = fr.r + (17 - fr.r) * Math.min(1, dt * 6.5);
+
+      if (t >= 1) {
+        collectedRings.push({
+          x: fr.destX,
+          y: fr.destY,
+          slotIndex: fr.slotIndex,
+          bounce: 1.0
+        });
+        spawnSparkles(fr.destX, fr.destY, 8);
+        flyingRings.splice(i, 1);
+      }
+    }
+
+    collectedRings.forEach((cr) => {
+      if (cr.bounce > 0) cr.bounce = Math.max(0, cr.bounce - dt * 3.5);
+    });
+
+    for (let i = holeWaves.length - 1; i >= 0; i--) {
+      const w = holeWaves[i];
+      w.life -= dt * 1.75;
+      w.r += (w.maxR - w.r) * Math.min(1, dt * 6.5);
+      if (w.life <= 0) holeWaves.splice(i, 1);
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 120 * dt;
+      p.life -= p.decay * dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    // ==================== ROOM MOUNTAIN STACKING PHYSICS ====================
+    // Engineered with high angle-of-repose & floor grip so objects truly heap into a tall mountain!
+    const subSteps = 4;
+    const subDt = dt / subSteps;
+    const gravity = 760;
+
+    for (let step = 0; step < subSteps; step++) {
+      for (let i = 0; i < roomItems.length; i++) {
+        const a = roomItems[i];
+        a.vy += gravity * subDt;
+        a.x += a.vx * subDt;
+        a.y += a.vy * subDt;
+        a.angle += a.vAngle * subDt;
+
+        // Room side walls
+        if (a.x - a.r < ROOM_LEFT) {
+          a.x = ROOM_LEFT + a.r;
+          a.vx = Math.abs(a.vx) * 0.2;
+        } else if (a.x + a.r > ROOM_RIGHT) {
+          a.x = ROOM_RIGHT - a.r;
+          a.vx = -Math.abs(a.vx) * 0.2;
+        }
+
+        // Room ceiling contact (items wedge tight right up against the bedroom ceiling!)
+        const ceilLimit = ROOM_TOP + a.r * 0.65;
+        if (a.y < ceilLimit) {
+          a.y = ceilLimit;
+          if (a.vy < 0) a.vy = 0;
+        }
+
+        // Crush room furniture underneath falling objects
+        for (let f = 0; f < furniture.length; f++) {
+          const fn = furniture[f];
+          if (fn.squish >= 0.85) continue;
+          const halfW = fn.w * 0.48;
+          if (a.x + a.r * 0.6 > fn.x - halfW && a.x - a.r * 0.6 < fn.x + halfW) {
+            const effH = fn.h * (1 - fn.squish * 0.86);
+            const furnTop = ROOM_FLOOR - effH;
+            if (a.y + a.r > furnTop && a.y < ROOM_FLOOR && a.vy > 0) {
+              const prevTarget = fn.targetSquish;
+              fn.targetSquish = Math.min(0.88, fn.targetSquish + a.mass * 0.055 * subDt * 18);
+              if (fn.targetSquish - prevTarget > 0.005 && fn.dustCooldown <= 0) {
+                fn.dustCooldown = 0.22;
+                fn.tilt = (a.x < fn.x ? 1 : -1) * Math.min(0.2, fn.targetSquish * 0.22);
+                spawnDust(fn.x, furnTop + 8, 5);
+                sfxCrunch();
+              }
+              const support = 1 - fn.squish;
+              if (support > 0.32) {
+                a.y = furnTop - a.r + 4;
+                a.vy *= -0.1 * support;
+                a.vx *= 0.65; // Don't fling sideways; stay on top and bury it!
+                a.vAngle *= 0.75;
+              }
+            }
+          }
+        }
+
+        // Floor collision with strong grip so base of mountain doesn't slide flat
+        if (a.y + a.r > ROOM_FLOOR) {
+          if (!a.hitSoundPlayed && a.vy > 85) {
+            a.hitSoundPlayed = true;
+            sfxThud(a.mass);
+            if (a.mass >= 3) spawnDust(a.x, ROOM_FLOOR - 2, 5);
+          }
+          a.y = ROOM_FLOOR - a.r;
+          a.vy = 0;
+          a.vx *= 0.55;
+          a.vAngle *= 0.55;
+          a.supported = 1;
+        }
+      }
+
+      // Pairwise pile collisions with steep angle-of-repose locking
+      for (let i = 0; i < roomItems.length; i++) {
+        const a = roomItems[i];
+        for (let j = i + 1; j < roomItems.length; j++) {
+          const b = roomItems[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          // Slight nestling factor (0.80) so objects interlock visually into a dense mountain
+          const minDist = (a.r + b.r) * 0.80;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < minDist * minDist && distSq > 0.0001) {
+            const dist = Math.sqrt(distSq);
+            let nx = dx / dist;
+            let ny = dy / dist;
+            const overlap = minDist - dist;
+
+            // Lower item acts as stable mountain anchor so upper item stacks ON TOP rather than shoving base flat
+            const aIsLower = a.y > b.y + 4;
+            const bIsLower = b.y > a.y + 4;
+            let moveA = 0.5;
+            let moveB = 0.5;
+            if (aIsLower) {
+              moveA = 0.14;
+              moveB = 0.86;
+            } else if (bIsLower) {
+              moveA = 0.86;
+              moveB = 0.14;
+            } else {
+              const totalM = a.mass + b.mass;
+              moveA = b.mass / totalM;
+              moveB = a.mass / totalM;
+            }
+
+            // Soften horizontal shove unless pile under chute is already hitting ceiling
+            const nearCeiling = Math.min(a.y, b.y) < ROOM_TOP + 68;
+            const horizScale = nearCeiling ? 1.05 : 0.58;
+
+            a.x -= nx * overlap * moveA * horizScale;
+            a.y -= ny * overlap * moveA;
+            b.x += nx * overlap * moveB * horizScale;
+            b.y += ny * overlap * moveB;
+
+            if (aIsLower) b.supported = 1;
+            if (bIsLower) a.supported = 1;
+
+            const rvx = b.vx - a.vx;
+            const rvy = b.vy - a.vy;
+            const velAlongNormal = rvx * nx + rvy * ny;
+
+            if (velAlongNormal < 0) {
+              if ((!a.hitSoundPlayed || !b.hitSoundPlayed) && -velAlongNormal > 135) {
+                a.hitSoundPlayed = true;
+                b.hitSoundPlayed = true;
+                sfxThud(Math.min(a.mass, b.mass));
+              }
+              const jImpulse = -1.06 * velAlongNormal / (1 / a.mass + 1 / b.mass);
+              const ix = jImpulse * nx * horizScale;
+              const iy = jImpulse * ny;
+
+              a.vx -= (ix / a.mass) * moveA * 1.4;
+              a.vy -= (iy / a.mass) * moveA * 1.4;
+              b.vx += (ix / b.mass) * moveB * 1.4;
+              b.vy += (iy / b.mass) * moveB * 1.4;
+
+              // Strong pile friction so stacked objects stay perched in tall peaks!
+              a.vx *= 0.72;
+              b.vx *= 0.72;
+              a.vAngle *= 0.7;
+              b.vAngle *= 0.7;
+            }
+          }
+        }
+      }
+    }
+
+    // Furniture continuous crushing & mountain peak tracking
+    mountainPeakY = ROOM_FLOOR;
+    for (let i = 0; i < roomItems.length; i++) {
+      const a = roomItems[i];
+      if (a.supported > 0) {
+        a.vx *= Math.pow(0.08, dt);
+        a.vAngle *= Math.pow(0.06, dt);
+        if (Math.abs(a.vx) < 3 && Math.abs(a.vy) < 8) {
+          a.vx = 0;
+          a.vAngle = 0;
+        }
+      } else {
+        a.vx *= Math.pow(0.5, dt);
+      }
+
+      // Track highest supported mountain peak
+      if (a.supported > 0 || a.vy < 40) {
+        mountainPeakY = Math.min(mountainPeakY, a.y - a.r);
+      }
+
+      // Check interaction with the two bedroom windows -> Pop open & spill objects out!
+      for (let wIdx = 0; wIdx < roomWindows.length; wIdx++) {
+        const win = roomWindows[wIdx];
+        if (
+          (a.supported > 0 || roomItems.length >= 14) &&
+          Math.abs(a.x - win.cx) < win.w * 0.65 &&
+          a.y - a.r < win.cy + win.h * 0.52 &&
+          a.y > ROOM_TOP + 25
+        ) {
+          registerWindowSpill(win, wIdx, a);
+        }
+      }
+
+      // Check interaction with the bedroom ceiling pendant lamp & ceiling reach!
+      if (a.supported > 0 && a.y - a.r <= ROOM_TOP + 34) {
+        if (!ceilingReached) {
+          ceilingReached = true;
+          ceilingCreakPulse = 1.0;
+          sfxCeilingBump();
+          spawnDust(a.x, ROOM_TOP + 6, 12);
+          spawnSparkles(a.x, ROOM_TOP + 14, 14);
+        }
+        if (Math.abs(a.x - ceilingLamp.x) < 115) {
+          const pushDir = a.x <= ceilingLamp.x ? 0.65 : -0.65;
+          ceilingLamp.vAngle += (pushDir - ceilingLamp.angle) * dt * 14;
+          if (!ceilingLamp.bumped) {
+            ceilingLamp.bumped = true;
+            sfxCeilingBump();
+            spawnDust(ceilingLamp.x, ROOM_TOP + 8, 8);
+          }
+        }
+      }
+    }
+
+    // Also guarantee window pop if overall mountain fills past mid-window height
+    if (landedScore > maxTotalScore * 0.34) {
+      roomWindows.forEach((win, idx) => {
+        if (!win.popped && roomItems.length > 0) {
+          const candidate = roomItems[roomItems.length - 1];
+          registerWindowSpill(win, idx, candidate);
+        }
+      });
+    }
+
+    // Update window animations & protruding item pop-scales
+    roomWindows.forEach((win) => {
+      win.open += (win.targetOpen - win.open) * Math.min(1, dt * 7);
+      win.spillItems.forEach((sp) => {
+        sp.popScale += (1 - sp.popScale) * Math.min(1, dt * 8);
+      });
+    });
+
+    // Update ceiling pendant lamp spring & ceiling creak pulse
+    if (ceilingCreakPulse > 0) ceilingCreakPulse = Math.max(0, ceilingCreakPulse - dt * 1.4);
+    const restAngle = ceilingLamp.bumped ? (ceilingLamp.angle >= 0 ? 0.52 : -0.52) : 0;
+    ceilingLamp.vAngle += (restAngle - ceilingLamp.angle) * 18 * dt;
+    ceilingLamp.vAngle *= Math.pow(0.12, dt);
+    ceilingLamp.angle += ceilingLamp.vAngle * dt;
+
+    // Update furniture crushing from pile weight above
+    for (let f = 0; f < furniture.length; f++) {
+      const fn = furniture[f];
+      if (fn.dustCooldown > 0) fn.dustCooldown -= dt;
+      let weightAbove = 0;
+      const halfW = fn.w * 0.58;
+      for (let i = 0; i < roomItems.length; i++) {
+        const it = roomItems[i];
+        if (Math.abs(it.x - fn.x) < halfW + it.r * 0.5 && it.y > ROOM_FLOOR - fn.h - 90) {
+          weightAbove += it.mass;
+        }
+      }
+      const weightTarget = Math.min(0.88, weightAbove * 0.075);
+      if (weightTarget > fn.targetSquish) {
+        if (weightTarget - fn.targetSquish > 0.08 && fn.dustCooldown <= 0) {
+          fn.dustCooldown = 0.25;
+          spawnDust(fn.x, ROOM_FLOOR - fn.h * (1 - fn.squish) + 6, 5);
+        }
+        fn.targetSquish = weightTarget;
+      }
+      fn.squish += (fn.targetSquish - fn.squish) * Math.min(1, dt * 7);
+    }
+
+    // Clear celebration once all street objects are swallowed
+    if (!gameCleared && remainingStreetCount === 0 && flyingRings.length === 0) {
+      clearTimer += dt;
+      if (clearTimer > 0.9) {
+        gameCleared = true;
+        sfxFanfare();
+        for (let i = 0; i < 75; i++) {
+          confetti.push({
+            x: Math.random() * PLAY_W,
+            y: -20 - Math.random() * 240,
+            vx: (Math.random() - 0.5) * 95,
+            vy: 85 + Math.random() * 145,
+            rot: Math.random() * Math.PI * 2,
+            vRot: (Math.random() - 0.5) * 6,
+            color: ['#ff5252', '#ffd740', '#69f0ae', '#40c4ff', '#ff80ab'][i % 5],
+            size: 7 + Math.random() * 6
+          });
+        }
+      }
+    }
+
+    if (gameCleared) {
+      replayButton.scale += (1 - replayButton.scale) * Math.min(1, dt * 6);
+      confetti.forEach((c) => {
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        c.rot += c.vRot * dt;
+        if (c.y > VH + 20) {
+          c.y = -20;
+          c.x = Math.random() * PLAY_W;
+        }
+      });
+    }
+  }
+
+  // Vivid, responsive 4-stage Sky Color progression (Day -> Bright Sunset -> Twilight -> Starry Night)
+  function lerpColor(c1, c2, t) {
+    const r = Math.round(c1[0] + (c2[0] - c1[0]) * t);
+    const g = Math.round(c1[1] + (c2[1] - c1[1]) * t);
+    const b = Math.round(c1[2] + (c2[2] - c1[2]) * t);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function getSkyProgress() {
+    // Advances briskly so Sunset appears early (Stage 2) and Night arrives clearly by Stage 4!
+    const raw = Math.min(1, landedScore / (maxTotalScore * 0.72));
+    return Math.pow(raw, 0.78);
+  }
+
+  function getSkyPalette(skyProg) {
+    const stops = [
+      { p: 0.00, top: [78, 178, 255],  bot: [178, 232, 255] }, // 1. Bright Day
+      { p: 0.30, top: [235, 88, 52],   bot: [255, 186, 76]  }, // 2. Vivid Orange Sunset
+      { p: 0.62, top: [72, 42, 128],   bot: [192, 86, 142]  }, // 3. Purple-Rose Twilight
+      { p: 0.92, top: [12, 20, 54],    bot: [34, 52, 106]   }  // 4. Deep Starry Midnight
+    ];
+    const r = Math.max(0, Math.min(1, skyProg));
+    if (r >= stops[stops.length - 1].p) {
+      return { top: 'rgb(12,20,54)', bot: 'rgb(34,52,106)' };
+    }
+    for (let i = 0; i < stops.length - 1; i++) {
+      if (r >= stops[i].p && r <= stops[i + 1].p) {
+        const localT = (r - stops[i].p) / (stops[i + 1].p - stops[i].p);
+        return {
+          top: lerpColor(stops[i].top, stops[i + 1].top, localT),
+          bot: lerpColor(stops[i].bot, stops[i + 1].bot, localT)
+        };
+      }
+    }
+    return { top: 'rgb(12,20,54)', bot: 'rgb(34,52,106)' };
+  }
+
+  function roundRectPath(x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  // Vector Art: Street & Fallen Objects (Zero text or numbers anywhere!)
+  function drawObjectShape(type, variant, w, h, nightFactor) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    switch (type) {
+      case 'cone': {
+        ctx.fillStyle = '#ff6d00';
+        ctx.strokeStyle = '#bf360c';
+        ctx.lineWidth = 2;
+        roundRectPath(-w * 0.5, h * 0.3, w, h * 0.2, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.36, h * 0.32);
+        ctx.lineTo(-w * 0.12, -h * 0.45);
+        ctx.lineTo(w * 0.12, -h * 0.45);
+        ctx.lineTo(w * 0.36, h * 0.32);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.24, 0.04 * h);
+        ctx.lineTo(-w * 0.17, -0.18 * h);
+        ctx.lineTo(w * 0.17, -0.18 * h);
+        ctx.lineTo(w * 0.24, 0.04 * h);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+      case 'flower': {
+        ctx.fillStyle = '#c96f4b';
+        ctx.strokeStyle = '#7a3e26';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.36, 0);
+        ctx.lineTo(w * 0.36, 0);
+        ctx.lineTo(w * 0.26, h * 0.46);
+        ctx.lineTo(-w * 0.26, h * 0.46);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#43a047';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -h * 0.22);
+        ctx.stroke();
+        const petalColors = ['#ff5252', '#ffca28', '#ec407a'];
+        ctx.fillStyle = petalColors[variant % 3];
+        const pr = Math.max(4, w * 0.18);
+        for (let a = 0; a < 5; a++) {
+          const ang = (a * Math.PI * 2) / 5;
+          ctx.beginPath();
+          ctx.arc(Math.cos(ang) * pr * 1.15, -h * 0.28 + Math.sin(ang) * pr * 1.15, pr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#fff176';
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.28, pr * 0.85, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'ball': {
+        const cols = ['#ff5252', '#29b6f6', '#ab47bc'];
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#37474f';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, w * 0.46, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = cols[variant % 3];
+        ctx.beginPath();
+        ctx.arc(0, 0, w * 0.46, -0.6, 0.9);
+        ctx.lineTo(0, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, w * 0.46, 2.2, 3.6);
+        ctx.lineTo(0, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, w * 0.46, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      }
+      case 'trash': {
+        ctx.fillStyle = variant === 1 ? '#4fc3f7' : '#90a4ae';
+        ctx.strokeStyle = '#455a64';
+        ctx.lineWidth = 2;
+        roundRectPath(-w * 0.38, -h * 0.28, w * 0.76, h * 0.72, 4);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(-w * 0.44, -h * 0.4, w * 0.88, h * 0.14, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.18, -h * 0.12);
+        ctx.lineTo(-w * 0.18, h * 0.28);
+        ctx.moveTo(0, -h * 0.12);
+        ctx.lineTo(0, h * 0.28);
+        ctx.moveTo(w * 0.18, -h * 0.12);
+        ctx.lineTo(w * 0.18, h * 0.28);
+        ctx.stroke();
+        break;
+      }
+      case 'hydrant': {
+        ctx.fillStyle = '#e53935';
+        ctx.strokeStyle = '#8e0000';
+        ctx.lineWidth = 2;
+        roundRectPath(-w * 0.3, -h * 0.25, w * 0.6, h * 0.68, 4);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(-w * 0.46, -h * 0.1, w * 0.92, h * 0.2, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.26, w * 0.28, Math.PI, 0);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'post': {
+        ctx.fillStyle = '#ef5350';
+        ctx.strokeStyle = '#9a0007';
+        ctx.lineWidth = 2;
+        roundRectPath(-w * 0.14, h * 0.1, w * 0.28, h * 0.38, 2);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(-w * 0.4, -h * 0.42, w * 0.8, h * 0.58, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#3e2723';
+        roundRectPath(-w * 0.26, -h * 0.26, w * 0.52, h * 0.1, 2);
+        ctx.fill();
+        break;
+      }
+      case 'duck': {
+        ctx.fillStyle = '#ffee58';
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(2, h * 0.14, w * 0.4, h * 0.28, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(-w * 0.18, -h * 0.16, w * 0.24, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ff7043';
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.38, -h * 0.18);
+        ctx.lineTo(-w * 0.56, -h * 0.12);
+        ctx.lineTo(-w * 0.38, -h * 0.06);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#263238';
+        ctx.beginPath();
+        ctx.arc(-w * 0.24, -h * 0.2, Math.max(2, w * 0.07), 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'bush': {
+        ctx.fillStyle = variant === 1 ? '#66bb6a' : '#43a047';
+        ctx.strokeStyle = '#1b5e20';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(-w * 0.22, h * 0.08, w * 0.26, 0, Math.PI * 2);
+        ctx.arc(w * 0.22, h * 0.08, w * 0.26, 0, Math.PI * 2);
+        ctx.arc(0, -h * 0.1, w * 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ff80ab';
+        ctx.beginPath();
+        ctx.arc(-w * 0.18, -h * 0.1, Math.max(2.8, w * 0.09), 0, Math.PI * 2);
+        ctx.arc(w * 0.2, h * 0.06, Math.max(2.8, w * 0.09), 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'vending': {
+        const bodyCols = ['#e53935', '#1e88e5', '#43a047'];
+        ctx.fillStyle = bodyCols[variant % 3];
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = 2.4;
+        roundRectPath(-w * 0.46, -h * 0.48, w * 0.92, h * 0.96, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = nightFactor > 0.25 ? '#fff9c4' : '#e1f5fe';
+        roundRectPath(-w * 0.35, -h * 0.39, w * 0.7, h * 0.46, 4);
+        ctx.fill();
+        ctx.stroke();
+        const drinkCols = ['#ff7043', '#66bb6a', '#29b6f6', '#ffee58'];
+        for (let row = 0; row < 2; row++) {
+          for (let col = 0; col < 4; col++) {
+            ctx.fillStyle = drinkCols[(col + row) % 4];
+            roundRectPath(-w * 0.28 + col * (w * 0.15), -h * 0.33 + row * (h * 0.21), w * 0.1, h * 0.15, 2);
+            ctx.fill();
+          }
+        }
+        ctx.fillStyle = '#37474f';
+        roundRectPath(-w * 0.3, h * 0.2, w * 0.6, h * 0.16, 3);
+        ctx.fill();
+        break;
+      }
+      case 'bike': {
+        const bikeCols = ['#ef5350', '#26c6da', '#ffa726'];
+        ctx.strokeStyle = '#37474f';
+        ctx.lineWidth = 2.5;
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.beginPath();
+        ctx.arc(-w * 0.3, h * 0.2, h * 0.26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(w * 0.3, h * 0.2, h * 0.26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = bikeCols[variant % 3];
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.3, h * 0.2);
+        ctx.lineTo(-w * 0.05, -h * 0.12);
+        ctx.lineTo(w * 0.22, -h * 0.12);
+        ctx.lineTo(w * 0.3, h * 0.2);
+        ctx.moveTo(-w * 0.3, h * 0.2);
+        ctx.lineTo(w * 0.02, h * 0.2);
+        ctx.lineTo(-w * 0.05, -h * 0.12);
+        ctx.moveTo(w * 0.22, -h * 0.12);
+        ctx.lineTo(w * 0.16, -h * 0.34);
+        ctx.lineTo(w * 0.07, -h * 0.34);
+        ctx.stroke();
+        ctx.strokeStyle = '#4e342e';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.13, -h * 0.18);
+        ctx.lineTo(0, -h * 0.18);
+        ctx.stroke();
+        break;
+      }
+      case 'bench': {
+        ctx.strokeStyle = '#37474f';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.36, h * 0.08);
+        ctx.lineTo(-w * 0.36, h * 0.45);
+        ctx.moveTo(w * 0.36, h * 0.08);
+        ctx.lineTo(w * 0.36, h * 0.45);
+        ctx.stroke();
+        ctx.fillStyle = '#a1683a';
+        ctx.strokeStyle = '#5d3a1a';
+        ctx.lineWidth = 2;
+        roundRectPath(-w * 0.46, -h * 0.36, w * 0.92, h * 0.22, 3);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(-w * 0.48, -h * 0.06, w * 0.96, h * 0.18, 3);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'lamp': {
+        if (nightFactor > 0.15) {
+          const glow = ctx.createRadialGradient(0, -h * 0.34, 2, 0, -h * 0.34, 38);
+          glow.addColorStop(0, `rgba(255, 241, 118, ${0.72 * nightFactor})`);
+          glow.addColorStop(1, 'rgba(255, 241, 118, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(0, -h * 0.34, 38, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = '#455a64';
+        ctx.fillStyle = '#546e7a';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(0, h * 0.45);
+        ctx.lineTo(0, -h * 0.28);
+        ctx.stroke();
+        roundRectPath(-w * 0.3, h * 0.38, w * 0.6, h * 0.1, 3);
+        ctx.fill();
+        ctx.fillStyle = nightFactor > 0.15 ? '#fff176' : '#fffde7';
+        ctx.strokeStyle = '#37474f';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.35, w * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'car':
+      case 'van': {
+        const isVan = type === 'van';
+        const carCols = ['#ef5350', '#29b6f6', '#ffca28'];
+        ctx.fillStyle = carCols[variant % 3];
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = 2.5;
+        roundRectPath(-w * 0.48, -h * 0.06, w * 0.96, h * 0.4, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        if (isVan) {
+          roundRectPath(-w * 0.38, -h * 0.42, w * 0.76, h * 0.42, 8);
+        } else {
+          ctx.moveTo(-w * 0.32, -h * 0.06);
+          ctx.lineTo(-w * 0.2, -h * 0.42);
+          ctx.lineTo(w * 0.22, -h * 0.42);
+          ctx.lineTo(w * 0.34, -h * 0.06);
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e1f5fe';
+        roundRectPath(-w * 0.22, -h * 0.35, w * 0.2, h * 0.24, 3);
+        ctx.fill();
+        roundRectPath(w * 0.03, -h * 0.35, w * 0.2, h * 0.24, 3);
+        ctx.fill();
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(-w * 0.44, h * 0.1, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath();
+        ctx.arc(-w * 0.28, h * 0.34, h * 0.17, 0, Math.PI * 2);
+        ctx.arc(w * 0.28, h * 0.34, h * 0.17, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#cfd8dc';
+        ctx.beginPath();
+        ctx.arc(-w * 0.28, h * 0.34, h * 0.08, 0, Math.PI * 2);
+        ctx.arc(w * 0.28, h * 0.34, h * 0.08, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'truck': {
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#f5f5f5';
+        roundRectPath(-w * 0.12, -h * 0.44, w * 0.58, h * 0.76, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#66bb6a';
+        roundRectPath(-w * 0.1, -h * 0.1, w * 0.54, h * 0.16, 2);
+        ctx.fill();
+        ctx.fillStyle = '#43a047';
+        roundRectPath(-w * 0.46, -h * 0.24, w * 0.34, h * 0.56, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e1f5fe';
+        roundRectPath(-w * 0.41, -h * 0.18, w * 0.2, h * 0.22, 3);
+        ctx.fill();
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath();
+        ctx.arc(-w * 0.3, h * 0.34, h * 0.16, 0, Math.PI * 2);
+        ctx.arc(w * 0.26, h * 0.34, h * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'bus': {
+        ctx.fillStyle = '#aed581';
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = 2.5;
+        roundRectPath(-w * 0.48, -h * 0.42, w * 0.96, h * 0.74, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fffde7';
+        roundRectPath(-w * 0.47, -h * 0.32, w * 0.94, h * 0.32, 4);
+        ctx.fill();
+        ctx.fillStyle = '#81d4fa';
+        for (let k = 0; k < 4; k++) {
+          roundRectPath(-w * 0.4 + k * (w * 0.21), -h * 0.27, w * 0.16, h * 0.22, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath();
+        ctx.arc(-w * 0.3, h * 0.34, h * 0.16, 0, Math.PI * 2);
+        ctx.arc(w * 0.3, h * 0.34, h * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'house':
+      case 'house2': {
+        const isTall = type === 'house2';
+        const wallCols = ['#fff8e1', '#e3f2fd', '#fff3e0'];
+        const roofCols = ['#e53935', '#3949ab', '#8d6e63'];
+        ctx.strokeStyle = '#3e2723';
+        ctx.lineWidth = 2.8;
+        ctx.fillStyle = '#a1887f';
+        roundRectPath(w * 0.18, -h * 0.44, w * 0.14, h * 0.24, 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = wallCols[variant % 3];
+        roundRectPath(-w * 0.4, -h * 0.12, w * 0.8, h * 0.58, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = roofCols[variant % 3];
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.49, -h * 0.1);
+        ctx.lineTo(0, -h * 0.48);
+        ctx.lineTo(w * 0.49, -h * 0.1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#8d6e63';
+        roundRectPath(-w * 0.1, h * 0.12, w * 0.2, h * 0.34, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = nightFactor > 0.2 ? '#ffe082' : '#b3e5fc';
+        roundRectPath(-w * 0.32, -h * 0.02, w * 0.16, h * 0.16, 2);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(w * 0.16, -h * 0.02, w * 0.16, h * 0.16, 2);
+        ctx.fill();
+        ctx.stroke();
+        if (isTall) {
+          ctx.beginPath();
+          ctx.arc(0, -h * 0.24, w * 0.08, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+      case 'shop': {
+        ctx.strokeStyle = '#3e2723';
+        ctx.lineWidth = 2.8;
+        ctx.fillStyle = '#ffe0b2';
+        roundRectPath(-w * 0.44, -h * 0.36, w * 0.88, h * 0.82, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = nightFactor > 0.2 ? '#fff59d' : '#e1f5fe';
+        roundRectPath(-w * 0.34, 0.02 * h, w * 0.42, h * 0.32, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#6d4c41';
+        roundRectPath(w * 0.14, 0.04 * h, w * 0.2, h * 0.42, 3);
+        ctx.fill();
+        ctx.stroke();
+        const stripes = 6;
+        const awW = (w * 0.92) / stripes;
+        for (let s = 0; s < stripes; s++) {
+          ctx.fillStyle = s % 2 === 0 ? '#ef5350' : '#ffffff';
+          roundRectPath(-w * 0.46 + s * awW, -h * 0.2, awW, h * 0.18, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // Vector Art: 10 Starting Room Furniture Pieces
+  function drawRoomFurnitureItem(fn, nightFactor) {
+    ctx.save();
+    const scaleY = Math.max(0.13, 1 - fn.squish * 0.86);
+    const scaleX = 1 + fn.squish * 0.36;
+    ctx.translate(fn.x, ROOM_FLOOR);
+    ctx.rotate(fn.tilt * fn.squish);
+    ctx.scale(scaleX, scaleY);
+
+    const w = fn.w;
+    const h = fn.h;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 2.4;
+
+    switch (fn.type) {
+      case 'bookshelf': {
+        ctx.fillStyle = '#8d6e63';
+        ctx.strokeStyle = '#4e342e';
+        roundRectPath(-w * 0.5, -h, w, h, 4);
+        ctx.fill();
+        ctx.stroke();
+        for (let s = 0; s < 3; s++) {
+          const sy = -h + 10 + s * (h * 0.31);
+          ctx.fillStyle = '#6d4c41';
+          roundRectPath(-w * 0.43, sy, w * 0.86, h * 0.25, 2);
+          ctx.fill();
+          const bCols = ['#ef5350', '#42a5f5', '#66bb6a', '#ffca28', '#ab47bc'];
+          for (let b = 0; b < 5; b++) {
+            ctx.fillStyle = bCols[(b + s) % 5];
+            roundRectPath(-w * 0.39 + b * 13, sy + 5, 10, h * 0.25 - 6, 1.5);
+            ctx.fill();
+          }
+        }
+        break;
+      }
+      case 'toybox': {
+        ctx.fillStyle = '#ffcc80';
+        ctx.strokeStyle = '#8d6e63';
+        roundRectPath(-w * 0.5, -h * 0.85, w, h * 0.85, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ff8a65';
+        roundRectPath(-w * 0.54, -h, w * 1.08, h * 0.2, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.42, 10, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'plant': {
+        ctx.fillStyle = '#d7ccc8';
+        ctx.strokeStyle = '#795548';
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.32, -h * 0.36);
+        ctx.lineTo(w * 0.32, -h * 0.36);
+        ctx.lineTo(w * 0.22, 0);
+        ctx.lineTo(-w * 0.22, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#43a047';
+        ctx.strokeStyle = '#1b5e20';
+        const leaves = [[-12, -h * 0.62, -0.4], [12, -h * 0.6, 0.4], [0, -h * 0.78, 0]];
+        leaves.forEach(([lx, ly, rot]) => {
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.rotate(rot);
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 10, 18, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        });
+        break;
+      }
+      case 'bed': {
+        ctx.fillStyle = '#a1887f';
+        ctx.strokeStyle = '#4e342e';
+        roundRectPath(-w * 0.5, -h, w * 0.12, h, 4);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(w * 0.4, -h * 0.55, w * 0.1, h * 0.55, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        roundRectPath(-w * 0.42, -h * 0.52, w * 0.84, h * 0.32, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff9c4';
+        roundRectPath(-w * 0.38, -h * 0.68, w * 0.22, h * 0.18, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#64b5f6';
+        roundRectPath(-w * 0.14, -h * 0.55, w * 0.56, h * 0.36, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#8d6e63';
+        roundRectPath(-w * 0.48, -h * 0.2, w * 0.96, h * 0.1, 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'teddy': {
+        ctx.fillStyle = '#a1683a';
+        ctx.strokeStyle = '#4e342e';
+        ctx.beginPath();
+        ctx.arc(-10, -h * 0.86, 6, 0, Math.PI * 2);
+        ctx.arc(10, -h * 0.86, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(0, -h * 0.32, 14, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.68, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.64, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#263238';
+        ctx.beginPath();
+        ctx.arc(-4, -h * 0.71, 1.8, 0, Math.PI * 2);
+        ctx.arc(4, -h * 0.71, 1.8, 0, Math.PI * 2);
+        ctx.arc(0, -h * 0.66, 2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'cushion': {
+        ctx.fillStyle = '#f48fb1';
+        ctx.strokeStyle = '#880e4f';
+        ctx.beginPath();
+        ctx.ellipse(0, -h * 0.5, w * 0.5, h * 0.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fce4ec';
+        ctx.beginPath();
+        ctx.ellipse(0, -h * 0.55, w * 0.24, h * 0.22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'desk': {
+        ctx.fillStyle = '#bcaaa4';
+        ctx.strokeStyle = '#4e342e';
+        roundRectPath(-w * 0.44, -h * 0.78, w * 0.08, h * 0.78, 2);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(w * 0.1, -h * 0.78, w * 0.34, h * 0.78, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#8d6e63';
+        roundRectPath(-w * 0.5, -h * 0.88, w, h * 0.12, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#4fc3f7';
+        ctx.beginPath();
+        ctx.arc(-w * 0.24, -h * 1.02, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'chair': {
+        ctx.fillStyle = '#a1887f';
+        ctx.strokeStyle = '#4e342e';
+        roundRectPath(-w * 0.36, -h * 0.48, w * 0.09, h * 0.48, 2);
+        ctx.fill();
+        ctx.stroke();
+        roundRectPath(w * 0.27, -h, w * 0.1, h, 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffab91';
+        roundRectPath(-w * 0.4, -h * 0.56, w * 0.76, h * 0.12, 4);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'tv': {
+        ctx.fillStyle = '#8d6e63';
+        ctx.strokeStyle = '#3e2723';
+        roundRectPath(-w * 0.48, -h * 0.38, w * 0.96, h * 0.38, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#37474f';
+        roundRectPath(-w * 0.4, -h * 0.98, w * 0.8, h * 0.54, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#81d4fa';
+        roundRectPath(-w * 0.34, -h * 0.92, w * 0.68, h * 0.42, 3);
+        ctx.fill();
+        ctx.fillStyle = '#81c784';
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.44, w * 0.28, Math.PI, 0);
+        ctx.fill();
+        ctx.fillStyle = '#ffee58';
+        ctx.beginPath();
+        ctx.arc(w * 0.16, -h * 0.8, 5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'floorlamp': {
+        if (nightFactor > 0.15 && fn.squish < 0.7) {
+          const lg = ctx.createRadialGradient(0, -h * 0.82, 4, 0, -h * 0.6, 80);
+          lg.addColorStop(0, `rgba(255, 238, 130, ${0.48 * nightFactor})`);
+          lg.addColorStop(1, 'rgba(255, 238, 130, 0)');
+          ctx.fillStyle = lg;
+          ctx.beginPath();
+          ctx.arc(0, -h * 0.68, 80, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = '#5d4037';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -h * 0.78);
+        ctx.stroke();
+        ctx.fillStyle = '#8d6e63';
+        roundRectPath(-w * 0.36, -7, w * 0.72, 7, 3);
+        ctx.fill();
+        ctx.fillStyle = '#fff59d';
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-w * 0.32, -h);
+        ctx.lineTo(w * 0.32, -h);
+        ctx.lineTo(w * 0.48, -h * 0.72);
+        ctx.lineTo(-w * 0.48, -h * 0.72);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // Draw bedroom window backdrop (sky view + curtains)
+  function drawWindowBackdrop(win, skyGrad, skyProg) {
+    const x = win.cx - win.w * 0.5;
+    const y = win.cy - win.h * 0.5;
+    ctx.save();
+    roundRectPath(x, y, win.w, win.h, 8);
+    ctx.fillStyle = skyGrad;
+    ctx.fill();
+
+    if (skyProg > 0.45) {
+      const alpha = Math.min(1, (skyProg - 0.45) / 0.4);
+      ctx.fillStyle = `rgba(255, 249, 196, ${alpha * 0.9})`;
+      ctx.beginPath();
+      ctx.arc(x + 32, y + 28, 2.2, 0, Math.PI * 2);
+      ctx.arc(x + 118, y + 36, 2.5, 0, Math.PI * 2);
+      ctx.arc(x + 78, y + 22, 1.9, 0, Math.PI * 2);
+      ctx.arc(x + 54, y + 60, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Soft side curtains
+    ctx.fillStyle = '#ffab91';
+    roundRectPath(x - 14, y - 4, 22, win.h + 8, 6);
+    ctx.fill();
+    roundRectPath(x + win.w - 8, y - 4, 22, win.h + 8, 6);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Draw outward-opening window sashes & objects visibly spilling/hanging out of the window!
+  function drawWindowSpillForeground(win, skyGrad, nightFactor) {
+    const x = win.cx - win.w * 0.5;
+    const y = win.cy - win.h * 0.5;
+    ctx.save();
+
+    if (win.open > 0.02) {
+      // Re-open the upper window sky pocket so protruding objects clearly silhouette against the outside sky!
+      ctx.save();
+      roundRectPath(x + 4, y + 4, win.w - 8, win.h - 8, 5);
+      ctx.clip();
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(x, y, win.w, win.h);
+      if (nightFactor > 0.25) {
+        ctx.fillStyle = `rgba(255, 249, 196, ${Math.min(1, nightFactor)})`;
+        ctx.beginPath();
+        ctx.arc(x + 34, y + 26, 2.3, 0, Math.PI * 2);
+        ctx.arc(x + 122, y + 32, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Objects bulging & hanging halfway OUT over the window sill!
+      win.spillItems.forEach((sp, idx) => {
+        const sway = Math.sin(clockTime * 3.2 + sp.phase) * 0.08;
+        ctx.save();
+        ctx.translate(win.cx + sp.ox, win.cy + sp.oy);
+        ctx.rotate(sp.tilt + sway);
+        ctx.scale(sp.popScale, sp.popScale);
+        // Sill shadow under protruding object
+        ctx.fillStyle = 'rgba(0,0,0,0.22)';
+        ctx.beginPath();
+        ctx.ellipse(0, sp.h * 0.28, sp.w * 0.38, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        drawObjectShape(sp.type, sp.variant, sp.w, sp.h, nightFactor);
+        ctx.restore();
+
+        // Little comic motion/breeze arc outside the window
+        if (idx < 2) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          const dir = sp.ox < 0 ? -1 : 1;
+          ctx.arc(win.cx + sp.ox + dir * 24, win.cy + sp.oy - 14, 12, dir < 0 ? 2.4 : -0.5, dir < 0 ? 3.8 : 0.9);
+          ctx.stroke();
+        }
+      });
+    }
+
+    // Window wooden outer frame
+    ctx.strokeStyle = '#8d6e63';
+    ctx.lineWidth = 7;
+    roundRectPath(x, y, win.w, win.h, 8);
+    ctx.stroke();
+
+    // Closed vs swung-open glass casement sashes
+    const paneW = win.w * 0.5 * (1 - win.open * 0.82);
+    const skewY = win.open * 14;
+
+    // Left casement sash
+    ctx.fillStyle = `rgba(225, 245, 254, ${0.32 * (1 - win.open * 0.5)})`;
+    ctx.strokeStyle = '#a1887f';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + paneW, y - skewY);
+    ctx.lineTo(x + paneW, y + win.h - skewY);
+    ctx.lineTo(x, y + win.h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Right casement sash
+    ctx.beginPath();
+    ctx.moveTo(x + win.w, y);
+    ctx.lineTo(x + win.w - paneW, y - skewY);
+    ctx.lineTo(x + win.w - paneW, y + win.h - skewY);
+    ctx.lineTo(x + win.w, y + win.h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Thick bottom window sill ledge
+    ctx.fillStyle = '#a1887f';
+    ctx.strokeStyle = '#5d4037';
+    ctx.lineWidth = 2.5;
+    roundRectPath(x - 10, y + win.h - 5, win.w + 20, 12, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Bedroom Ceiling Pendant Light (gets knocked askew when the mountain reaches the ceiling!)
+  function drawCeilingLamp(nightFactor) {
+    ctx.save();
+    ctx.translate(ceilingLamp.x, ROOM_TOP);
+    ctx.rotate(ceilingLamp.angle);
+
+    if (nightFactor > 0.1) {
+      const g = ctx.createRadialGradient(0, 42, 4, 0, 48, 110);
+      g.addColorStop(0, `rgba(255, 241, 130, ${0.42 * nightFactor})`);
+      g.addColorStop(1, 'rgba(255, 241, 130, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 46, 110, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cord
+    ctx.strokeStyle = '#5d4037';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 26);
+    ctx.stroke();
+
+    // Warm bulb
+    ctx.fillStyle = '#fff59d';
+    ctx.beginPath();
+    ctx.arc(0, 38, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dome shade
+    ctx.fillStyle = '#ffcc80';
+    ctx.strokeStyle = '#8d6e63';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 36, 22, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawGoldenRing(x, y, r, tiltY = 0.52) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, tiltY);
+    ctx.lineWidth = Math.max(4, r * 0.3);
+    ctx.strokeStyle = '#ef6c00';
+    ctx.beginPath();
+    ctx.arc(0, 2.5, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.lineWidth = Math.max(1.6, r * 0.12);
+    ctx.strokeStyle = '#fffde7';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.95, -2.4, -0.7);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Pictorial stage-unlock badges on the thin bright right-side golden ring record bar
+  function drawStageUnlockBadge(x, y, stage, unlocked, popScale) {
+    ctx.save();
+    ctx.translate(x, y);
+    const sc = (unlocked ? 1 : 0.88) * Math.max(1, popScale || 1);
+    ctx.scale(sc, sc);
+
+    ctx.fillStyle = unlocked ? '#fff8e1' : 'rgba(255, 255, 255, 0.55)';
+    ctx.strokeStyle = unlocked ? '#ffa000' : '#d7ccc8';
+    ctx.lineWidth = unlocked ? 2.8 : 1.8;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.save();
+    ctx.globalAlpha = unlocked ? 1 : 0.38;
+    if (stage === 1) {
+      drawObjectShape('cone', 0, 13, 15, 0);
+    } else if (stage === 2) {
+      drawObjectShape('bike', 0, 19, 14, 0);
+    } else if (stage === 3) {
+      drawObjectShape('car', 0, 20, 12, 0);
+    } else if (stage === 4) {
+      drawObjectShape('house', 0, 18, 16, 0);
+    }
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function render() {
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    const bleedLeft = -viewOffsetX / viewScale - 20;
+    const bleedRight = VW + viewOffsetX / viewScale + 20;
+    const playBleedW = PLAY_W - bleedLeft;
+    const bleedTop = -viewOffsetY / viewScale - 20;
+    const bleedBottom = VH + viewOffsetY / viewScale + 20;
+
+    const skyProg = getSkyProgress();
+    const nightFactor = Math.max(0, Math.min(1, (skyProg - 0.22) / 0.65));
+    const skyPal = getSkyPalette(skyProg);
+
+    // ==================== 1. UPPER HALF: SKY & TOWN (clipped strictly left of PLAY_W) ====================
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bleedLeft, bleedTop, playBleedW, bleedBottom - bleedTop);
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(0, bleedTop, 0, SKY_BOTTOM);
+    skyGrad.addColorStop(0, skyPal.top);
+    skyGrad.addColorStop(1, skyPal.bot);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(bleedLeft, bleedTop, playBleedW, SKY_BOTTOM - bleedTop + 2);
+
+    // Sun setting through bright orange sunset
+    if (skyProg < 0.62) {
+      const sunT = skyProg / 0.62;
+      const sunX = 190 + sunT * 130;
+      const sunY = 40 + sunT * 92;
+      ctx.fillStyle = skyProg > 0.22 ? '#ff7043' : '#ffee58';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 27, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Twinkling Stars & Rising Crescent Moon
+    if (skyProg > 0.44) {
+      const starAlpha = Math.min(1, (skyProg - 0.44) / 0.4);
+      stars.forEach((st) => {
+        const tw = 0.55 + 0.45 * Math.sin(clockTime * 3.2 + st.phase);
+        ctx.fillStyle = `rgba(255, 249, 196, ${starAlpha * tw})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      const moonY = 124 - starAlpha * 76;
+      ctx.save();
+      ctx.globalAlpha = starAlpha;
+      ctx.fillStyle = '#fff59d';
+      ctx.beginPath();
+      ctx.arc(910, moonY, 23, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = skyPal.top;
+      ctx.beginPath();
+      ctx.arc(920, moonY - 5, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const cloudAlpha = Math.max(0.14, 0.88 - nightFactor * 0.68);
+    ctx.fillStyle = `rgba(255, 255, 255, ${cloudAlpha})`;
+    clouds.forEach((c) => {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.s, c.s);
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.arc(22, -6, 26, 0, Math.PI * 2);
+      ctx.arc(48, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Street ground layers
+    ctx.fillStyle = '#dce775';
+    ctx.fillRect(bleedLeft, STREET_TOP, playBleedW, 24);
+    ctx.fillStyle = '#cfd8dc';
+    ctx.fillRect(bleedLeft, STREET_TOP + 24, playBleedW, 74);
+    ctx.fillStyle = '#607d8b';
+    ctx.fillRect(bleedLeft, STREET_TOP + 98, playBleedW, 108);
+    ctx.fillStyle = '#eceff1';
+    for (let rx = -140; rx < PLAY_W + 60; rx += 84) {
+      roundRectPath(rx, STREET_TOP + 148, 44, 7, 3);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#aed581';
+    ctx.fillRect(bleedLeft, STREET_TOP + 206, playBleedW, STREET_BOTTOM - (STREET_TOP + 206));
+
+    if (nightFactor > 0.05) {
+      ctx.fillStyle = `rgba(18, 26, 68, ${nightFactor * 0.36})`;
+      ctx.fillRect(bleedLeft, STREET_TOP, playBleedW, STREET_BOTTOM - STREET_TOP);
+    }
+
+    holeWaves.forEach((hw) => {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 213, 79, ${Math.max(0, hw.life)})`;
+      ctx.lineWidth = 6 * hw.life;
+      ctx.beginPath();
+      ctx.arc(hw.x, hw.y, Math.max(1, hw.r), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // THE BLACK ROUND HOLE (starts larger, grows clearly across 4 distinct stages)
+    const nextThresh = RING_THRESHOLDS[Math.min(ringsEarned, RING_THRESHOLDS.length - 1)];
+    const prevThresh = ringsEarned === 0 ? 0 : RING_THRESHOLDS[ringsEarned - 1];
+    const ringGauge = ringsEarned >= RING_THRESHOLDS.length
+      ? 1
+      : Math.max(0, Math.min(1, (totalScore - prevThresh) / Math.max(0.1, nextThresh - prevThresh)));
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 215, 64, 0.3)';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(hole.x, hole.y, hole.r + 6, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (ringGauge > 0.01) {
+      ctx.strokeStyle = '#ffd740';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(hole.x, hole.y, hole.r + 6, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * ringGauge);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#263238';
+    ctx.beginPath();
+    ctx.arc(hole.x, hole.y, hole.r + 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    const holeGrad = ctx.createRadialGradient(hole.x, hole.y, hole.r * 0.18, hole.x, hole.y, hole.r);
+    holeGrad.addColorStop(0, '#000000');
+    holeGrad.addColorStop(0.8, '#07070d');
+    holeGrad.addColorStop(1, '#1e2536');
+    ctx.fillStyle = holeGrad;
+    ctx.beginPath();
+    ctx.arc(hole.x, hole.y, hole.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Street items sorted by Y
+    const sortedStreet = streetItems
+      .filter((it) => it.state !== 'gone')
+      .sort((a, b) => a.y - b.y);
+
+    for (let i = 0; i < sortedStreet.length; i++) {
+      const it = sortedStreet[i];
+      ctx.save();
+      const wobbleAngle = it.wobble > 0 ? Math.sin(it.wobble * Math.PI * 6) * 0.16 * it.wobble : 0;
+      const hopOffset = it.hopT > 0 ? -Math.abs(Math.sin(it.hopT * Math.PI * 2)) * 18 * it.hopT : 0;
+      const scale = it.state === 'swallowing' ? Math.max(0.15, 1 - it.swallowT * 0.82) : 1;
+
+      if (it.state === 'idle') {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.18)';
+        ctx.beginPath();
+        ctx.ellipse(it.x, it.y + it.h * 0.42, it.w * 0.42, Math.max(4, it.h * 0.11), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.translate(it.x, it.y + hopOffset);
+      ctx.rotate(it.leanAngle + wobbleAngle);
+      ctx.scale(scale, scale);
+      drawObjectShape(it.type, it.variant, it.w, it.h, nightFactor);
+      ctx.restore();
+    }
+
+    // ==================== 2. LOWER HALF: MY ROOM & MOUNTAIN ACCUMULATION ====================
+    ctx.fillStyle = '#fff3e0';
+    ctx.fillRect(bleedLeft, ROOM_TOP, playBleedW, ROOM_FLOOR - ROOM_TOP);
+    ctx.fillStyle = 'rgba(255, 204, 153, 0.25)';
+    for (let wx = -140; wx < PLAY_W + 40; wx += 48) {
+      ctx.fillRect(wx, ROOM_TOP, 18, ROOM_FLOOR - ROOM_TOP);
+    }
+
+    // Window sky backdrops
+    roomWindows.forEach((win) => drawWindowBackdrop(win, skyGrad, skyProg));
+
+    // Cute heart wall picture between windows (zero text)
+    ctx.save();
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#8d6e63';
+    ctx.lineWidth = 4;
+    roundRectPath(527, 488, 66, 52, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ff8a80';
+    ctx.beginPath();
+    ctx.arc(554, 512, 7, 0, Math.PI * 2);
+    ctx.arc(566, 512, 7, 0, Math.PI * 2);
+    ctx.moveTo(547, 515);
+    ctx.lineTo(560, 528);
+    ctx.lineTo(573, 515);
+    ctx.fill();
+    ctx.restore();
+
+    // Ceiling pendant light (before pile or slightly integrated so mountain crowds & tilts it)
+    drawCeilingLamp(nightFactor);
+
+    // Floor & baseboard
+    ctx.fillStyle = '#d7ccc8';
+    ctx.fillRect(bleedLeft, ROOM_FLOOR - 10, playBleedW, 10);
+    ctx.fillStyle = '#a1683a';
+    ctx.fillRect(bleedLeft, ROOM_FLOOR, playBleedW, bleedBottom - ROOM_FLOOR);
+    ctx.strokeStyle = '#5d3a1a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(bleedLeft, ROOM_FLOOR);
+    ctx.lineTo(PLAY_W, ROOM_FLOOR);
+    ctx.stroke();
+
+    // 10 Room furniture pieces drawn BEHIND the mountain so they get crushed and completely buried!
+    for (let f = 0; f < furniture.length; f++) {
+      drawRoomFurnitureItem(furniture[f], nightFactor);
+    }
+
+    // Window frame & outward-spilling objects drawn so you always see objects bursting out of the open windows!
+    // Closed windows stay behind the pile; popped-open windows show their protruding objects clearly!
+    roomWindows.forEach((win) => {
+      if (!win.popped) drawWindowSpillForeground(win, skyGrad, nightFactor);
+    });
+
+    // Tall stacked mountain of swallowed objects in the bedroom
+    for (let i = 0; i < roomItems.length; i++) {
+      const ri = roomItems[i];
+      ctx.save();
+      ctx.translate(ri.x, ri.y);
+      ctx.rotate(ri.angle);
+      drawObjectShape(ri.type, ri.variant, ri.w, ri.h, nightFactor);
+      ctx.restore();
+    }
+
+    // Open windows with objects spilling/hanging halfway OUT of the bedroom window frames!
+    roomWindows.forEach((win) => {
+      if (win.popped) drawWindowSpillForeground(win, skyGrad, nightFactor);
+    });
+
+    // ==================== 3. CROSS-SECTION FLOOR/CEILING DIVIDER & CHUTE ====================
+    const creakLift = ceilingCreakPulse > 0 ? Math.sin(ceilingCreakPulse * Math.PI * 5) * 3.5 * ceilingCreakPulse : 0;
+    ctx.fillStyle = '#5d4037';
+    ctx.fillRect(bleedLeft, DIVIDER_TOP, playBleedW, DIVIDER_BOTTOM - DIVIDER_TOP);
+    ctx.fillStyle = '#795548';
+    ctx.fillRect(bleedLeft, DIVIDER_TOP + 5, playBleedW, 10);
+    ctx.fillStyle = ceilingReached ? '#ffe082' : '#8d6e63';
+    ctx.fillRect(bleedLeft, DIVIDER_BOTTOM - 8 + creakLift, playBleedW, 8);
+
+    // Connected dark chute moving with the hole
+    const chuteHalfW = Math.min(130, hole.r * 0.92);
+    ctx.fillStyle = '#07070c';
+    ctx.fillRect(hole.x - chuteHalfW, DIVIDER_TOP - 1, chuteHalfW * 2, DIVIDER_BOTTOM - DIVIDER_TOP + 4);
+    ctx.fillStyle = '#000000';
+    ctx.beginPath();
+    ctx.ellipse(hole.x, DIVIDER_BOTTOM + 2, chuteHalfW, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffd740';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(hole.x, DIVIDER_BOTTOM + 2, chuteHalfW, 10, 0, 0, Math.PI);
+    ctx.stroke();
+
+    ctx.restore(); // End play-area clip
+
+    // ==================== 4. THIN, BRIGHT PICTORIAL GOLDEN RING BAR (RIGHT EDGE) ====================
+    ctx.save();
+    const barGrad = ctx.createLinearGradient(PLAY_W, 0, VW, 0);
+    barGrad.addColorStop(0, '#fff9e6');
+    barGrad.addColorStop(1, '#ffecb3');
+    ctx.fillStyle = barGrad;
+    ctx.fillRect(PLAY_W, bleedTop, bleedRight - PLAY_W, bleedBottom - bleedTop);
+
+    ctx.strokeStyle = '#ffb300';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(PLAY_W + 1.5, bleedTop);
+    ctx.lineTo(PLAY_W + 1.5, bleedBottom);
+    ctx.stroke();
+
+    const barCX = PLAY_W + RING_BAR_W * 0.5;
+
+    // Cute wooden base & slender golden pole (no dark strip, no empty dark ellipses!)
+    ctx.fillStyle = '#a1683a';
+    ctx.strokeStyle = '#5d3a1a';
+    ctx.lineWidth = 2;
+    roundRectPath(barCX - 20, VH - 34, 40, 14, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    const poleGrad = ctx.createLinearGradient(barCX - 5, 0, barCX + 5, 0);
+    poleGrad.addColorStop(0, '#ffa000');
+    poleGrad.addColorStop(0.5, '#fff59d');
+    poleGrad.addColorStop(1, '#ffa000');
+    ctx.fillStyle = poleGrad;
+    roundRectPath(barCX - 4.5, 62, 9, VH - 94, 4.5);
+    ctx.fill();
+
+    // Small subtle gold bead notches on the pole
+    for (let s = 0; s < RING_THRESHOLDS.length; s++) {
+      const sy = getRingSlotY(s);
+      ctx.fillStyle = 'rgba(255, 160, 0, 0.35)';
+      ctx.beginPath();
+      ctx.arc(barCX, sy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stacked earned Golden Rings on the golden pole
+    collectedRings.forEach((cr) => {
+      const bounceY = cr.bounce > 0 ? -Math.abs(Math.sin(cr.bounce * Math.PI * 2)) * 9 * cr.bounce : 0;
+      drawGoldenRing(cr.x, cr.y + bounceY, 17, 0.5);
+    });
+
+    // Pictorial hole-growth medallions along the pole (Cone -> Bike -> Car -> House)
+    drawStageUnlockBadge(barCX, VH - 46,            1, holeStage >= 1, badgePop[1]);
+    drawStageUnlockBadge(barCX, getRingSlotY(1),    2, holeStage >= 2, badgePop[2]);
+    drawStageUnlockBadge(barCX, getRingSlotY(4),    3, holeStage >= 3, badgePop[3]);
+    drawStageUnlockBadge(barCX, getRingSlotY(6),    4, holeStage >= 4, badgePop[4]);
+
+    // Top golden star finial (lights up bright gold when ceiling reached or all rings earned)
+    const crownLit = ceilingReached || ringsEarned >= RING_THRESHOLDS.length;
+    ctx.save();
+    ctx.translate(barCX, 44);
+    ctx.fillStyle = crownLit ? '#ffd740' : '#ffe082';
+    ctx.strokeStyle = crownLit ? '#ff6f00' : '#d7ccc8';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    for (let p = 0; p < 10; p++) {
+      const r = p % 2 === 0 ? 15 : 7;
+      const a = (p * Math.PI) / 5 - Math.PI * 0.5;
+      if (p === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Flying Golden Rings (drawn over bar & scene)
+    flyingRings.forEach((fr) => {
+      drawGoldenRing(fr.x, fr.y, fr.r, 0.78);
+    });
+    ctx.restore();
+
+    // Particles (dust & golden sparkles)
+    particles.forEach((p) => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // ==================== 5. NON-VERBAL DRAG HINT & CLEAR CELEBRATION ====================
+    if (!hasDraggedOnce) {
+      const hx = hole.x + Math.cos(clockTime * 2.4) * 38;
+      const hy = hole.y + Math.sin(clockTime * 2.4) * 20 + 20;
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(-0.35);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#263238';
+      ctx.lineWidth = 3;
+      roundRectPath(-6, -24, 12, 26, 6);
+      ctx.fill();
+      ctx.stroke();
+      roundRectPath(-14, -6, 30, 26, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (gameCleared) {
+      confetti.forEach((c) => {
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(c.rot);
+        ctx.fillStyle = c.color;
+        ctx.fillRect(-c.size * 0.5, -c.size * 0.3, c.size, c.size * 0.6);
+        ctx.restore();
+      });
+
+      if (replayButton.scale > 0.05) {
+        const pulse = 1 + Math.sin(clockTime * 4) * 0.05;
+        ctx.save();
+        ctx.translate(replayButton.x, replayButton.y);
+        ctx.scale(replayButton.scale * pulse, replayButton.scale * pulse);
+
+        ctx.fillStyle = '#ffd740';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(0, 0, replayButton.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#3e2723';
+        ctx.lineWidth = 7;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 0, 20, 0.4, Math.PI * 1.82);
+        ctx.stroke();
+
+        ctx.fillStyle = '#3e2723';
+        ctx.beginPath();
+        ctx.moveTo(15, -21);
+        ctx.lineTo(27, -7);
+        ctx.lineTo(9, -6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.04, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
