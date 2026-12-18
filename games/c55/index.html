@@ -1,0 +1,2574 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>拍手どろぼう</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #14050c;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 0 48px rgba(0, 0, 0, 0.9);
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+
+  const W = 1200;
+  const H = 850;
+  let scale = 1;
+
+  function resize() {
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    scale = Math.min(ww / W, wh / H);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.style.width = Math.floor(W * scale) + 'px';
+    canvas.style.height = Math.floor(H * scale) + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+  document.addEventListener('contextmenu', e => e.preventDefault());
+
+  function roundRectPath(x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function lerpColor(hex1, hex2, t) {
+    const c1 = parseInt(hex1.slice(1), 16);
+    const c2 = parseInt(hex2.slice(1), 16);
+    const r = Math.round(lerp((c1 >> 16) & 255, (c2 >> 16) & 255, t));
+    const g = Math.round(lerp((c1 >> 8) & 255, (c2 >> 8) & 255, t));
+    const b = Math.round(lerp(c1 & 255, c2 & 255, t));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  // =========================================================================
+  // Web Audio Synthesizer (Zero External Resources)
+  // =========================================================================
+  let audioCtx = null;
+  let noiseBuffer = null;
+
+  function initAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      const len = audioCtx.sampleRate * 1.5;
+      noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function playTone(freq, dur, type = 'triangle', vol = 0.12, slideTo = null, delay = 0) {
+    if (!audioCtx) return;
+    try {
+      const t0 = audioCtx.currentTime + delay;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    } catch (e) {}
+  }
+
+  function playClapBurst(intensity = 1) {
+    if (!audioCtx || !noiseBuffer) return;
+    try {
+      const count = Math.min(24, Math.floor(10 + intensity * 3.5));
+      for (let i = 0; i < count; i++) {
+        const delay = i * 0.04 + Math.random() * 0.035;
+        const t0 = audioCtx.currentTime + delay;
+        const src = audioCtx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = 1050 + Math.random() * 1000;
+        filter.Q.value = 1.6;
+        const gain = audioCtx.createGain();
+        const v = (0.1 + Math.random() * 0.08) * Math.min(1.6, 0.85 + intensity * 0.12);
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.linearRampToValueAtTime(v, t0 + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.09);
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(audioCtx.destination);
+        src.start(t0, Math.random() * 0.5, 0.1);
+      }
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((n, idx) => {
+        playTone(n, 0.45, 'sine', 0.075, n * 1.03, idx * 0.045);
+      });
+    } catch (e) {}
+  }
+
+  function playAngrySound(count = 1) {
+    if (!audioCtx) return;
+    const base = Math.max(105, 200 - count * 7);
+    playTone(base, 0.24, 'sawtooth', 0.12, base * 0.72, 0.04);
+    playTone(base * 0.92, 0.34, 'sawtooth', 0.13, base * 0.56, 0.22);
+  }
+
+  function playBouquetPop(delay = 0) {
+    const pitch = 560 + Math.random() * 360;
+    playTone(pitch, 0.14, 'sine', 0.095, pitch * 1.48, delay);
+  }
+
+  function playPropHover(idx) {
+    const scaleNotes = [392, 440, 493.88, 523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5, 1174.66];
+    const f = scaleNotes[idx % scaleNotes.length];
+    playTone(f, 0.12, 'sine', 0.06, f * 1.06, 0);
+  }
+
+  function playTumbleSound() {
+    playTone(430, 0.2, 'triangle', 0.08, 150, 0);
+  }
+
+  const waltzMelody = [
+    659.25, 587.33, 659.25, 783.99, 659.25, 523.25,
+    587.33, 493.88, 587.33, 783.99, 587.33, 493.88,
+    523.25, 659.25, 783.99, 1046.5, 987.77, 880.0,
+    783.99, 659.25, 587.33, 523.25, 587.33, 659.25
+  ];
+  const galopMelody = [
+    523.25, 523.25, 587.33, 659.25, 587.33, 523.25, 659.25, 783.99,
+    880.0, 783.99, 698.46, 659.25, 587.33, 659.25, 587.33, 493.88
+  ];
+  let musicStep = 0;
+  let musicTimer = 0;
+
+  function updateMusic(dt, phase, chaosLevel, prePoseRatio) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const baseInterval = phase === 1 ? 0.32 : phase === 2 ? 0.23 : Math.max(0.13, 0.19 - chaosLevel * 0.006);
+    musicTimer += dt;
+    if (musicTimer >= baseInterval) {
+      musicTimer -= baseInterval;
+      if (prePoseRatio > 0.2) {
+        const f = 330 + prePoseRatio * 740 + (musicStep % 3) * 55;
+        playTone(f, 0.1, 'triangle', 0.065, f * 1.08, 0);
+      } else if (phase < 3) {
+        const note = waltzMelody[musicStep % waltzMelody.length];
+        if (musicStep % 3 === 0) {
+          playTone(note * 0.5, 0.22, 'sine', 0.055);
+        }
+        playTone(note, 0.2, phase === 1 ? 'sine' : 'triangle', 0.05);
+      } else {
+        const note = galopMelody[musicStep % galopMelody.length];
+        if (musicStep % 2 === 0) {
+          playTone(196, 0.11, 'triangle', 0.065);
+        }
+        playTone(note, 0.13, 'triangle', 0.065);
+      }
+      musicStep++;
+    }
+  }
+
+  // =========================================================================
+  // Stage World & Quantities
+  // - 11 Oversized Multi-Row Stage Props (>= 10), starring HERO MOP near center!
+  // - Up to 10 Dancers (>= 8), clearly growing each time applause is stolen!
+  // - 24 Expressive Audience Members (>= 20) with animated clapping hands!
+  // - Up to 60 Big Colorful Bouquets (>= 15) piling visibly around props!
+  // - Curtain & Lighting Chaos Transformation driven by accumulated chasers!
+  // =========================================================================
+
+  let hasInteracted = false;
+  let elapsed = 0;
+  let stealCount = 0;
+  let currentPhase = 1; // 1: Solo, 2: Group Dance + Chasers, 3: Full Fever Chaos
+  let phaseBannerPulse = 0;
+  let stageShake = 0;
+
+  // Smoothly animated visual chaos blend (0.0 -> 1.0) driven by accumulated angry chasers
+  let chaosVisual = 0;
+
+  const spot = {
+    x: 600,
+    y: 440,
+    targetX: 600,
+    targetY: 440,
+    vx: 0,
+    vy: 0,
+    radius: 94,
+    dragging: false,
+    lastHoveredProp: -1,
+    tutorialAnim: 0
+  };
+
+  // 11 Large Props arranged in rich 2-tier depth filling the stage!
+  // Star Prop: 'mop' placed prominently near center-left (x: 428, y: 422, scale: 1.58)!
+  const propDefs = [
+    // Upper/Mid Stage Tier
+    { id: 'piano',      x: 122,  y: 368, sc: 1.48, hitR: 84 },
+    { id: 'ladder',     x: 278,  y: 336, sc: 1.42, hitR: 76 },
+    { id: 'mop',        x: 428,  y: 422, sc: 1.65, hitR: 96, isHero: true }, // HERO MOP NEAR CENTER!
+    { id: 'plant',      x: 772,  y: 418, sc: 1.52, hitR: 90 },               // BIG PLANT NEAR CENTER-RIGHT!
+    { id: 'bust',       x: 916,  y: 336, sc: 1.42, hitR: 76 },
+    { id: 'bass',       x: 1072, y: 366, sc: 1.48, hitR: 84 },
+    // Foreground Wing & Mid-Side Tier
+    { id: 'gramophone', x: 148,  y: 504, sc: 1.42, hitR: 80 },
+    { id: 'cat',        x: 294,  y: 492, sc: 1.44, hitR: 80 },
+    { id: 'broom',      x: 504,  y: 326, sc: 1.36, hitR: 74 },
+    { id: 'hatrack',    x: 696,  y: 326, sc: 1.36, hitR: 74 },
+    { id: 'kettle',     x: 906,  y: 494, sc: 1.42, hitR: 80 },
+    { id: 'watering',   x: 1054, y: 506, sc: 1.44, hitR: 80 }
+  ];
+
+  const props = propDefs.map((p, index) => ({
+    ...p,
+    index,
+    bouquetCount: 0,
+    happyTimer: 0,
+    bounce: 0,
+    wiggle: Math.random() * Math.PI * 2
+  }));
+
+  const landedBouquets = [];
+  const flyingBouquets = [];
+  const MAX_LANDED_BOUQUETS = 64;
+
+  const tutuColors = [
+    '#ff5c93', '#4cc9f0', '#ffd166', '#b388ff', '#52e59b',
+    '#ff8c42', '#ff477e', '#72efdd', '#c77dff', '#ffe66d'
+  ];
+  const hairColors = [
+    '#4a2c18', '#231916', '#9e5a24', '#d49b38', '#3b202d',
+    '#6b3820', '#1f1a24', '#8c3b2b', '#b87a28', '#402618'
+  ];
+
+  let performers = [];
+  let chasers = []; // Accumulated angry dancers chasing the spotlight!
+  const MAX_TOTAL_DANCERS = 10;
+
+  const particles = [];
+  const shockwaves = [];
+
+  // 24 Large Expressive Audience Members (>= 20) in 2 big rows with animated clapping hands!
+  const audience = [];
+  function initAudience() {
+    const outfitColors = ['#5e2750', '#2b4c7e', '#7a2e43', '#2e5e4e', '#6b3fa0', '#8c4a27', '#3b3561'];
+    const skinTones = ['#f2c6a8', '#e5b293', '#d49c7b', '#f7d5bc', '#c68b68'];
+    // Back row: 13 members
+    for (let i = 0; i < 13; i++) {
+      audience.push({
+        row: 0,
+        x: 68 + i * 88,
+        y: 718 + (i % 2) * 5,
+        scale: 1.05,
+        hair: hairColors[i % hairColors.length],
+        outfit: outfitColors[i % outfitColors.length],
+        skin: skinTones[i % skinTones.length],
+        style: i % 4,
+        clapPhase: i * 0.7,
+        idleClapPhase: Math.random() * Math.PI * 2,
+        lookX: W * 0.5,
+        jump: 0
+      });
+    }
+    // Front row: 11 larger foreground members (Total = 24 >= 20)
+    for (let i = 0; i < 11; i++) {
+      audience.push({
+        row: 1,
+        x: 110 + i * 98,
+        y: 794 + (i % 2) * 4,
+        scale: 1.22,
+        hair: hairColors[(i + 4) % hairColors.length],
+        outfit: outfitColors[(i + 2) % outfitColors.length],
+        skin: skinTones[(i + 1) % skinTones.length],
+        style: (i + 1) % 4,
+        clapPhase: i * 0.85,
+        idleClapPhase: Math.random() * Math.PI * 2,
+        lookX: W * 0.5,
+        jump: 0
+      });
+    }
+  }
+  initAudience();
+
+  let applauseTimer = 0;
+  let applauseTargetX = W * 0.5;
+  let applauseIntensity = 1;
+
+  let waveTimer = 0.35;
+  let waveCount = 0;
+  let colorCursor = 0;
+
+  function createDancer(spawnX, targetX, targetY) {
+    const cIdx = colorCursor % tutuColors.length;
+    colorCursor++;
+    return {
+      x: spawnX,
+      y: targetY,
+      targetX,
+      targetY,
+      vx: 0,
+      vy: 0,
+      tutu: tutuColors[cIdx],
+      hair: hairColors[cIdx],
+      crownColor: '#ffe066',
+      spinAngle: 0,
+      state: 'entering', // entering -> spinning -> prepose -> posed -> angry_shock -> chasing
+      timer: 0,
+      spinDuration: 1.05,
+      prePoseDuration: 1.45,
+      posePower: 1,
+      jumpY: 0,
+      angrySteamTimer: 0,
+      tumbleTimer: 0,
+      stepPhase: Math.random() * Math.PI * 2,
+      stolen: false
+    };
+  }
+
+  function updatePhaseProgression() {
+    // Immediate, unmistakable progression tied to both time AND stolen applause / chasers!
+    let nextPhase = currentPhase;
+    if (chasers.length >= 4 || stealCount >= 3 || elapsed >= 28) {
+      nextPhase = 3;
+    } else if (chasers.length >= 1 || stealCount >= 1 || elapsed >= 11) {
+      nextPhase = Math.max(currentPhase, 2);
+    }
+    if (nextPhase !== currentPhase) {
+      currentPhase = nextPhase;
+      phaseBannerPulse = 1.8;
+      spawnConfettiBurst(W * 0.5, 120, 32);
+    }
+  }
+
+  function spawnWave() {
+    updatePhaseProgression();
+    waveCount++;
+    const chaos = chasers.length;
+
+    // Wave 1 starts as a clear Solo (Phase 1).
+    // Right after 1st steal (or wave 2+), Group Dance (2 to 4 dancers together!) clearly appears!
+    let desiredCount = 1;
+    if (currentPhase === 1 && waveCount === 1 && stealCount === 0) {
+      desiredCount = 1;
+    } else if (currentPhase === 2) {
+      desiredCount = Math.min(3, 2 + Math.floor(stealCount / 2));
+    } else {
+      desiredCount = 3;
+    }
+
+    const freeSlots = Math.max(0, MAX_TOTAL_DANCERS - chasers.length);
+    const newCount = Math.min(desiredCount, freeSlots);
+    // Keep at least 6 angry chasers actively running around even when at max cap!
+    const recruitCount = freeSlots === 0 ? Math.min(2, desiredCount) : Math.max(0, desiredCount - newCount);
+
+    const totalWave = newCount + recruitCount;
+    const stageSpots =
+      totalWave === 1
+        ? [{ x: 600, y: 452 }]
+        : totalWave === 2
+        ? [
+            { x: 545, y: 456 },
+            { x: 655, y: 456 }
+          ]
+        : [
+            { x: 525, y: 468 },
+            { x: 600, y: 432 },
+            { x: 675, y: 468 }
+          ];
+
+    const posePower = 1 + chaos * 0.48;
+    const spinDur = currentPhase === 1 ? 1.05 : currentPhase === 2 ? 0.92 : 0.8;
+    const preDur = currentPhase === 1 ? 1.45 : currentPhase === 2 ? 1.3 : 1.15;
+
+    performers = [];
+
+    for (let i = 0; i < newCount; i++) {
+      const sp = stageSpots[i];
+      const fromLeft = i % 2 === 0;
+      const d = createDancer(fromLeft ? -45 : W + 45, sp.x, sp.y);
+      d.posePower = posePower;
+      d.spinDuration = spinDur;
+      d.prePoseDuration = preDur;
+      performers.push(d);
+    }
+
+    for (let r = 0; r < recruitCount && chasers.length > 0; r++) {
+      const recruited = chasers.shift();
+      const sp = stageSpots[newCount + r];
+      recruited.targetX = sp.x;
+      recruited.targetY = sp.y;
+      recruited.state = 'entering';
+      recruited.timer = 0;
+      recruited.posePower = posePower;
+      recruited.spinDuration = spinDur * 0.85;
+      recruited.prePoseDuration = preDur;
+      recruited.tumbleTimer = 0;
+      recruited.stolen = false;
+      performers.push(recruited);
+    }
+  }
+
+  spawnWave();
+
+  // =========================================================================
+  // Spotlight Prop Detection (2D Stage Coverage)
+  // =========================================================================
+  function getIlluminatedProp() {
+    let best = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < props.length; i++) {
+      const p = props[i];
+      const dx = spot.x - p.x;
+      const dy = (spot.y - p.y) * 1.15;
+      const dist = Math.hypot(dx, dy);
+      if (dist < p.hitR && dist < bestScore) {
+        bestScore = dist;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  // =========================================================================
+  // Big Visible Bouquets & Celebratory Particles
+  // =========================================================================
+  const flowerPalettes = [
+    ['#ff3366', '#ff85a1', '#ffd166'],
+    ['#ffb703', '#fb8500', '#fff3b0'],
+    ['#b5179e', '#f72585', '#ff9ebb'],
+    ['#00bbf9', '#00f5d4', '#fee440'],
+    ['#ff4d6d', '#ffd166', '#72efdd']
+  ];
+
+  function throwBouquetsAtProp(prop, count) {
+    for (let i = 0; i < count; i++) {
+      const sender = audience[Math.floor(Math.random() * audience.length)];
+      sender.jump = 22;
+
+      const pal = flowerPalettes[(prop.bouquetCount + i) % flowerPalettes.length];
+      // Visible semicircular garland/mound around the base & sides of the prop so they clearly pile up!
+      const slot = prop.bouquetCount + i;
+      const ring = Math.floor(slot / 6);
+      const idxInRing = slot % 6;
+      const arcAngle = -Math.PI * 0.88 + (idxInRing / 5) * (Math.PI * 0.76) + Math.PI * 0.5;
+      const radX = (36 + Math.min(34, ring * 13)) * (prop.isHero ? 1.15 : 1.0);
+      const radY = 16 + Math.min(20, ring * 7);
+      const destX = Math.max(48, Math.min(W - 48, prop.x + Math.sin(arcAngle - Math.PI * 0.5) * radX));
+      const destY = prop.y + 22 + Math.cos(arcAngle - Math.PI * 0.5) * radY - ring * 4;
+
+      flyingBouquets.push({
+        startX: sender.x,
+        startY: sender.y - 36,
+        x: sender.x,
+        y: sender.y - 36,
+        destX,
+        destY,
+        arcHeight: 190 + Math.random() * 120,
+        t: -i * 0.09,
+        dur: 0.58 + Math.random() * 0.16,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 11,
+        colors: pal,
+        wrapColor: i % 2 === 0 ? '#fff3d1' : '#ffe0eb',
+        ribbonColor: i % 2 === 0 ? '#ff2a5f' : '#ff9f1c',
+        targetProp: prop
+      });
+    }
+  }
+
+  function spawnSparkles(x, y, count, color, speed = 130) {
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + Math.random() * 0.5;
+      const sp = speed * (0.45 + Math.random() * 0.85);
+      particles.push({
+        type: 'star',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 40,
+        size: 6 + Math.random() * 8,
+        color,
+        life: 0,
+        maxLife: 0.55 + Math.random() * 0.35
+      });
+    }
+  }
+
+  function spawnAngrySteam(x, y) {
+    for (let i = 0; i < 4; i++) {
+      particles.push({
+        type: 'steam',
+        x: x + (Math.random() - 0.5) * 30,
+        y: y - 62,
+        vx: (Math.random() - 0.5) * 65,
+        vy: -65 - Math.random() * 50,
+        size: 11 + Math.random() * 9,
+        color: '#fff0f3',
+        life: 0,
+        maxLife: 0.52 + Math.random() * 0.22
+      });
+    }
+  }
+
+  function spawnConfettiBurst(x, y, amount) {
+    const cols = ['#ff3366', '#ffd166', '#06d6a0', '#4cc9f0', '#c77dff', '#ffffff'];
+    for (let i = 0; i < amount; i++) {
+      const a = -Math.PI * 0.12 - Math.random() * Math.PI * 0.76;
+      const sp = 160 + Math.random() * 260;
+      particles.push({
+        type: 'confetti',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        size: 7 + Math.random() * 6,
+        rot: Math.random() * 6,
+        color: cols[i % cols.length],
+        life: 0,
+        maxLife: 1.15 + Math.random() * 0.6
+      });
+    }
+  }
+
+  // =========================================================================
+  // Drag Input (iPad Landscape Touch & Pointer)
+  // =========================================================================
+  function clientToStage(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  function updateSpotTarget(px, py) {
+    spot.targetX = Math.max(70, Math.min(W - 70, px));
+    let clampedY = Math.max(315, Math.min(540, py));
+
+    // Gentle magnetic assist toward nearby props so 5-year-olds easily light up any prop!
+    let bestP = null;
+    let bestD = 78;
+    for (const p of props) {
+      const d = Math.hypot(spot.targetX - p.x, clampedY - p.y);
+      if (d < bestD) {
+        bestD = d;
+        bestP = p;
+      }
+    }
+    if (bestP) {
+      spot.targetX = lerp(spot.targetX, bestP.x, 0.35);
+      clampedY = lerp(clampedY, bestP.y + 8, 0.45);
+    }
+    spot.targetY = clampedY;
+  }
+
+  function handlePointerStart(clientX, clientY) {
+    initAudio();
+    hasInteracted = true;
+    const pt = clientToStage(clientX, clientY);
+    spot.dragging = true;
+    updateSpotTarget(pt.x, pt.y);
+  }
+
+  function handlePointerMove(clientX, clientY) {
+    if (!spot.dragging) return;
+    const pt = clientToStage(clientX, clientY);
+    updateSpotTarget(pt.x, pt.y);
+  }
+
+  function handlePointerEnd() {
+    spot.dragging = false;
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+    handlePointerStart(e.clientX, e.clientY);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    e.preventDefault();
+    handlePointerMove(e.clientX, e.clientY);
+  }, { passive: false });
+
+  window.addEventListener('pointerup', () => handlePointerEnd());
+  window.addEventListener('pointercancel', () => handlePointerEnd());
+
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (e.touches.length > 0) {
+      handlePointerStart(e.touches[0].clientX, e.touches[0].clientY);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length > 0) {
+      handlePointerMove(e.touches[0].clientX, e.touches[0].clientY);
+    }
+  }, { passive: false });
+
+  window.addEventListener('touchend', () => handlePointerEnd());
+
+  // =========================================================================
+  // Core Game Loop & Chain-Reaction Logic
+  // =========================================================================
+  function triggerStealAtProp(targetProp) {
+    stealCount++;
+    const chaos = chasers.length;
+
+    targetProp.happyTimer = 2.4;
+    targetProp.bounce = 24;
+
+    const volleyCount = Math.min(8, 4 + Math.floor(chaos * 0.55));
+    throwBouquetsAtProp(targetProp, volleyCount);
+
+    applauseTimer = 2.5;
+    applauseTargetX = targetProp.x;
+    applauseIntensity = 1.2 + chaos * 0.38;
+    stageShake = Math.min(14, 4.5 + chaos * 1.2);
+
+    playClapBurst(applauseIntensity);
+    spawnSparkles(targetProp.x, targetProp.y - 25, 16 + chaos * 2, '#ffe066', 190);
+    if (chaos >= 2 || stealCount >= 2) {
+      spawnConfettiBurst(targetProp.x, targetProp.y - 15, 18 + chaos * 3);
+    }
+
+    shockwaves.push({
+      x: targetProp.x,
+      y: targetProp.y + 12,
+      r: 24,
+      maxR: 155 + chaos * 16,
+      color: '#ffe066',
+      life: 0,
+      maxLife: 0.6
+    });
+
+    // Every posing performer gets furious and joins the chasing mob!
+    performers.forEach(d => {
+      d.stolen = true;
+      d.state = 'angry_shock';
+      d.timer = 0;
+      spawnAngrySteam(d.x, d.y);
+    });
+    playAngrySound(chaos + performers.length);
+    updatePhaseProgression();
+  }
+
+  function resolvePoseClimax() {
+    const litProp = getIlluminatedProp();
+
+    if (litProp) {
+      triggerStealAtProp(litProp);
+      return;
+    }
+
+    // Check if spotlight is directly on one of the posing dancers
+    let litDancer = null;
+    for (const d of performers) {
+      if (Math.hypot(spot.x - d.x, spot.y - d.y) < 82) {
+        litDancer = d;
+        break;
+      }
+    }
+
+    if (litDancer) {
+      // Polite brief applause for dancer if spotlight stayed on center dancer
+      applauseTimer = 1.1;
+      applauseTargetX = litDancer.x;
+      applauseIntensity = 0.6;
+      playClapBurst(0.45);
+      spawnSparkles(litDancer.x, litDancer.y - 35, 9, '#ffffff', 100);
+      performers.forEach(d => {
+        d.stolen = false;
+        d.state = 'bowing';
+        d.timer = 0;
+      });
+    } else {
+      // Shifted off-dancer onto floor -> nearest prop steals the show!
+      let nearest = props[2]; // default Hero Mop
+      let minD = Infinity;
+      for (const p of props) {
+        const d = Math.hypot(spot.x - p.x, spot.y - p.y);
+        if (d < minD) {
+          minD = d;
+          nearest = p;
+        }
+      }
+      spot.targetX = nearest.x;
+      spot.targetY = nearest.y + 8;
+      triggerStealAtProp(nearest);
+    }
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    spot.tutorialAnim += dt;
+
+    updatePhaseProgression();
+
+    // Smooth visual chaos interpolation based on accumulated angry chasers (0..8+)
+    const targetChaosVisual = Math.min(1, chasers.length / 7);
+    chaosVisual = lerp(chaosVisual, targetChaosVisual, Math.min(1, dt * 2.5));
+
+    if (phaseBannerPulse > 0) phaseBannerPulse = Math.max(0, phaseBannerPulse - dt);
+    if (stageShake > 0) stageShake = Math.max(0, stageShake - dt * 18);
+
+    // Move spotlight smoothly
+    const prevX = spot.x;
+    const prevY = spot.y;
+    spot.x += (spot.targetX - spot.x) * Math.min(1, dt * 18);
+    spot.y += (spot.targetY - spot.y) * Math.min(1, dt * 16);
+    spot.vx = (spot.x - prevX) / Math.max(0.001, dt);
+    spot.vy = (spot.y - prevY) / Math.max(0.001, dt);
+
+    const litProp = getIlluminatedProp();
+    if (litProp) {
+      if (spot.lastHoveredProp !== litProp.index) {
+        spot.lastHoveredProp = litProp.index;
+        litProp.bounce = Math.max(litProp.bounce, 10);
+        if (hasInteracted) playPropHover(litProp.index);
+      }
+      litProp.wiggle += dt * 11;
+    } else {
+      spot.lastHoveredProp = -1;
+    }
+
+    for (const p of props) {
+      if (p.happyTimer > 0) p.happyTimer = Math.max(0, p.happyTimer - dt);
+      if (p.bounce > 0) p.bounce = Math.max(0, p.bounce - dt * 42);
+    }
+
+    // Update Active Performers
+    let prePoseRatio = 0;
+    let triggerClimaxNow = false;
+
+    for (let i = performers.length - 1; i >= 0; i--) {
+      const d = performers[i];
+      d.timer += dt;
+
+      if (d.state === 'entering') {
+        const dx = d.targetX - d.x;
+        d.x += dx * Math.min(1, dt * 5.2);
+        d.spinAngle += dt * 11;
+        d.jumpY = Math.abs(Math.sin(d.timer * 11)) * 12;
+        if (Math.abs(dx) < 6 || d.timer > 0.95) {
+          d.x = d.targetX;
+          d.state = 'spinning';
+          d.timer = 0;
+        }
+      } else if (d.state === 'spinning') {
+        const spinSpeed = 13 + d.posePower * 3.8;
+        d.spinAngle += dt * spinSpeed;
+        d.jumpY = Math.abs(Math.sin(d.timer * 9)) * (7 + d.posePower * 2.2);
+        d.x = d.targetX + Math.sin(d.timer * 4.5) * 16;
+        if (d.timer >= d.spinDuration) {
+          d.state = 'prepose';
+          d.timer = 0;
+        }
+      } else if (d.state === 'prepose') {
+        const ratio = Math.min(1, d.timer / d.prePoseDuration);
+        prePoseRatio = Math.max(prePoseRatio, ratio);
+        d.spinAngle += dt * (17 + ratio * 28 + d.posePower * 4);
+        d.x += (d.targetX - d.x) * Math.min(1, dt * 8);
+        if (ratio > 0.7) {
+          const leapT = (ratio - 0.7) / 0.3;
+          d.jumpY = Math.sin(leapT * Math.PI * 0.85) * (24 + d.posePower * 18);
+        } else {
+          d.jumpY = 0;
+        }
+        if (Math.random() < dt * (9 + d.posePower * 5)) {
+          spawnSparkles(d.x, d.y - 42 - d.jumpY, 1, d.tutu, 80);
+        }
+        if (d.timer >= d.prePoseDuration) {
+          d.state = 'posed';
+          d.timer = 0;
+          d.jumpY = Math.min(64, 14 + (d.posePower - 1) * 15);
+          shockwaves.push({
+            x: d.x,
+            y: d.y - d.jumpY * 0.5,
+            r: 16,
+            maxR: 85 + d.posePower * 38,
+            color: d.tutu,
+            life: 0,
+            maxLife: 0.52
+          });
+          if (d.posePower >= 1.8) {
+            spawnSparkles(d.x, d.y - 45 - d.jumpY, Math.min(22, Math.floor(8 + d.posePower * 3)), '#ffffff', 175);
+          }
+          triggerClimaxNow = true;
+        }
+      } else if (d.state === 'posed') {
+        d.jumpY = Math.max(0, d.jumpY - dt * 70);
+        // Allow player a reactive window: if they slide spotlight onto a prop right as dancer poses, steal it too!
+        if (!d.stolen && litProp && d.timer < 0.45) {
+          triggerStealAtProp(litProp);
+        }
+      } else if (d.state === 'angry_shock') {
+        d.jumpY = Math.abs(Math.sin(d.timer * 24)) * 18;
+        if (Math.random() < dt * 9) {
+          spawnAngrySteam(d.x, d.y);
+        }
+        if (d.timer >= 0.72) {
+          if (chasers.length < MAX_TOTAL_DANCERS) {
+            d.state = 'chasing';
+            d.jumpY = 0;
+            d.vx = 0;
+            d.vy = 0;
+            chasers.push(d);
+          }
+          performers.splice(i, 1);
+        }
+      } else if (d.state === 'bowing') {
+        d.jumpY = 0;
+        // Even during bow, dragging light to a prop steals late applause!
+        if (litProp && d.timer < 0.55) {
+          triggerStealAtProp(litProp);
+          continue;
+        }
+        if (d.timer >= 0.85) {
+          performers.splice(i, 1);
+        }
+      }
+    }
+
+    if (triggerClimaxNow) {
+      resolvePoseClimax();
+    }
+
+    if (performers.length === 0) {
+      waveTimer -= dt;
+      if (waveTimer <= 0) {
+        waveTimer = currentPhase === 3 ? 0.35 : 0.55;
+        spawnWave();
+      }
+    }
+
+    // Update Accumulated Angry Chasing Dancers running wildly across the stage after the spotlight!
+    const speedBoost = currentPhase === 3 ? 1.35 : 1.1;
+    const rapidWhip = Math.hypot(spot.vx, spot.vy) > 980;
+
+    for (let i = 0; i < chasers.length; i++) {
+      const c = chasers[i];
+      c.stepPhase += dt * (17 + (i % 4) * 2);
+      c.angrySteamTimer -= dt;
+      if (c.angrySteamTimer <= 0) {
+        c.angrySteamTimer = 0.45 + Math.random() * 0.55;
+        spawnAngrySteam(c.x, c.y);
+      }
+
+      if (c.tumbleTimer > 0) {
+        c.tumbleTimer -= dt;
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        c.vx *= 0.92;
+        c.vy *= 0.92;
+        c.spinAngle += dt * 18;
+        c.jumpY = Math.abs(Math.sin(c.tumbleTimer * 11)) * 18;
+        c.x = Math.max(70, Math.min(W - 70, c.x));
+        c.y = Math.max(320, Math.min(555, c.y));
+        continue;
+      }
+
+      const angleOffset = (i / Math.max(1, chasers.length)) * Math.PI * 2 + elapsed * 1.5;
+      const spreadR = 26 + (i % 3) * 24;
+      const goalX = spot.x + Math.cos(angleOffset) * spreadR;
+      const goalY = Math.max(325, Math.min(555, spot.y + 18 + Math.sin(angleOffset) * 24));
+
+      const dx = goalX - c.x;
+      const dy = goalY - c.y;
+      const dist = Math.hypot(dx, dy) || 1;
+
+      const maxSpd = (185 + (i % 4) * 26 + chasers.length * 12) * speedBoost;
+      const ax = (dx / dist) * maxSpd * 3.8;
+      const ay = (dy / dist) * maxSpd * 3.4;
+
+      if (rapidWhip && dist < 230 && (c.vx * spot.vx + c.vy * spot.vy) < -18000 && Math.random() < dt * 5) {
+        c.tumbleTimer = 0.65;
+        c.vx = Math.sign(c.vx || 1) * 210;
+        c.vy = (Math.random() - 0.5) * 90;
+        if (hasInteracted) playTumbleSound();
+        spawnSparkles(c.x, c.y - 38, 5, '#ffe066', 95);
+        continue;
+      }
+
+      c.vx += (ax - c.vx * 2.7) * dt;
+      c.vy += (ay - c.vy * 2.7) * dt;
+
+      // Keep chasers well separated so every angry dancer in the mob stands out clearly!
+      for (let j = 0; j < chasers.length; j++) {
+        if (i === j) continue;
+        const o = chasers[j];
+        const sx = c.x - o.x;
+        const sy = c.y - o.y;
+        const sd = Math.hypot(sx, sy);
+        if (sd > 0 && sd < 52) {
+          const push = ((52 - sd) / 52) * 310;
+          c.vx += (sx / sd) * push * dt;
+          c.vy += (sy / sd) * push * dt;
+        }
+      }
+
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.x = Math.max(70, Math.min(W - 70, c.x));
+      c.y = Math.max(325, Math.min(560, c.y));
+      c.jumpY = Math.abs(Math.sin(c.stepPhase)) * (10 + (currentPhase === 3 ? 6 : 0));
+
+      if (chasers.length >= 3) {
+        stageShake = Math.max(stageShake, Math.min(3.8, chasers.length * 0.38));
+      }
+    }
+
+    // Update Flying Bouquets -> Accumulated Landed Bouquets
+    for (let i = flyingBouquets.length - 1; i >= 0; i--) {
+      const b = flyingBouquets[i];
+      b.t += dt / b.dur;
+      if (b.t < 0) continue;
+      if (b.t >= 1) {
+        b.targetProp.bouquetCount++;
+        b.targetProp.bounce = Math.max(b.targetProp.bounce, 14);
+        if (hasInteracted) playBouquetPop();
+        spawnSparkles(b.destX, b.destY, 5, b.colors[0], 85);
+
+        landedBouquets.push({
+          propIndex: b.targetProp.index,
+          x: b.destX,
+          y: b.destY,
+          rot: (Math.random() - 0.5) * 0.85,
+          colors: b.colors,
+          wrapColor: b.wrapColor,
+          ribbonColor: b.ribbonColor,
+          popScale: 1.6
+        });
+        if (landedBouquets.length > MAX_LANDED_BOUQUETS) {
+          landedBouquets.shift();
+        }
+        flyingBouquets.splice(i, 1);
+      } else {
+        const u = b.t;
+        b.x = b.startX + (b.destX - b.startX) * u;
+        const linearY = b.startY + (b.destY - b.startY) * u;
+        b.y = linearY - Math.sin(u * Math.PI) * b.arcHeight;
+        b.rot += b.vRot * dt;
+      }
+    }
+
+    for (const lb of landedBouquets) {
+      if (lb.popScale > 1) {
+        lb.popScale = Math.max(1, lb.popScale - dt * 3.8);
+      }
+    }
+
+    // Update Audience (Always lively, huge visible clapping burst on applause, plus gentle rhythmic clapping to music!)
+    if (applauseTimer > 0) applauseTimer = Math.max(0, applauseTimer - dt);
+    for (const aud of audience) {
+      const focusX = applauseTimer > 0 ? applauseTargetX : spot.x;
+      aud.lookX += (focusX - aud.lookX) * Math.min(1, dt * 7);
+      aud.idleClapPhase += dt * (4.5 + chaosVisual * 4);
+      if (applauseTimer > 0) {
+        aud.clapPhase += dt * (24 + applauseIntensity * 5);
+        aud.jump = Math.abs(Math.sin(aud.clapPhase * 0.65)) * (13 + Math.min(12, applauseIntensity * 3));
+      } else {
+        // Gentle lively bounce & occasional rhythmic claps when prop is lit or chaos is high!
+        const excitedByHover = litProp ? 1 : 0;
+        if (excitedByHover || chasers.length >= 2) {
+          aud.clapPhase += dt * (11 + chasers.length * 1.5);
+          aud.jump = Math.abs(Math.sin(aud.clapPhase * 0.5)) * (3 + excitedByHover * 4);
+        } else {
+          aud.jump = Math.max(0, aud.jump - dt * 35);
+        }
+      }
+    }
+
+    // Particles & Shockwaves
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life += dt;
+      if (pt.life >= pt.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.type === 'confetti') {
+        pt.vy += 260 * dt;
+        pt.vx *= 0.98;
+        pt.rot += dt * 8;
+      } else if (pt.type === 'star') {
+        pt.vy += 120 * dt;
+      }
+    }
+
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      const sw = shockwaves[i];
+      sw.life += dt;
+      if (sw.life >= sw.maxLife) {
+        shockwaves.splice(i, 1);
+      } else {
+        const u = sw.life / sw.maxLife;
+        sw.r = 20 + (sw.maxR - 20) * (1 - Math.pow(1 - u, 2));
+      }
+    }
+
+    updateMusic(dt, currentPhase, chasers.length, prePoseRatio);
+  }
+
+  // =========================================================================
+  // Curtain & Lighting Palette Helper (Accumulated Chaser Stage Chaos Layer!)
+  // =========================================================================
+  function getCurtainColors() {
+    // 0 chasers: Classic Royal Crimson (#8a1232)
+    // 2-4 chasers: Vivid Electric Violet-Magenta (#9b1979 / #5e17eb)
+    // 5+ chasers: Flashing Carnival Rainbow / Fever Gold-Magenta!
+    const n = chasers.length;
+    if (n === 0) {
+      return { main: '#8a1232', dark: '#540a1e', trim: '#e6b84c', glow: 'rgba(255, 220, 130, 0.3)' };
+    } else if (n <= 2) {
+      const t = n / 2;
+      return {
+        main: lerpColor('#8a1232', '#9d176e', t),
+        dark: lerpColor('#540a1e', '#590b42', t),
+        trim: '#f5cb5c',
+        glow: 'rgba(255, 160, 220, 0.45)'
+      };
+    } else if (n <= 4) {
+      const t = (n - 2) / 2;
+      return {
+        main: lerpColor('#9d176e', '#6919c7', t),
+        dark: lerpColor('#590b42', '#3a0a78', t),
+        trim: '#00f5d4',
+        glow: 'rgba(114, 239, 221, 0.55)'
+      };
+    } else {
+      // Fever Rainbow Cycle when 5+ angry dancers are chasing!
+      const hue = (elapsed * 130) % 360;
+      const hue2 = (hue + 45) % 360;
+      return {
+        main: `hsl(${hue}, 78%, 42%)`,
+        dark: `hsl(${hue}, 82%, 24%)`,
+        trim: `hsl(${hue2}, 95%, 65%)`,
+        glow: `hsla(${hue2}, 95%, 65%, 0.7)`
+      };
+    }
+  }
+
+  // =========================================================================
+  // Rich Full-Stage Scenery & Lighting (No Empty Dark Gap!)
+  // =========================================================================
+  function drawBackdropAndFloor() {
+    const n = chasers.length;
+    const pal = getCurtainColors();
+
+    // Richly painted Ballet Theatre Backdrop (y: 55 .. 275 — shortened so wooden stage floor is huge & lush!)
+    const skyGrad = ctx.createLinearGradient(0, 55, 0, 278);
+    if (n === 0) {
+      skyGrad.addColorStop(0, '#2c1e4a');
+      skyGrad.addColorStop(0.55, '#4b2d73');
+      skyGrad.addColorStop(1, '#7a4988');
+    } else if (n <= 3) {
+      skyGrad.addColorStop(0, '#2a1659');
+      skyGrad.addColorStop(0.55, '#68248c');
+      skyGrad.addColorStop(1, '#b53471');
+    } else {
+      const h1 = (elapsed * 95) % 360;
+      const h2 = (h1 + 70) % 360;
+      skyGrad.addColorStop(0, `hsl(${h1}, 70%, 24%)`);
+      skyGrad.addColorStop(0.6, `hsl(${h2}, 75%, 36%)`);
+      skyGrad.addColorStop(1, `hsl(${(h1 + 140) % 360}, 80%, 44%)`);
+    }
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 55, W, 225);
+
+    // Painted Swan-Lake Moon, Castle Silhouette & Starry Garland on the upper backdrop
+    ctx.save();
+    // Glowing full moon / disco mirror ball transformation!
+    const moonX = 600;
+    const moonY = 152;
+    if (n >= 4) {
+      // Sparkling Mirror Disco Ball descends in high chaos!
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(moonX, 55);
+      ctx.lineTo(moonX, moonY - 38);
+      ctx.stroke();
+
+      // Colorful disco rays shooting across upper stage
+      const rayCount = 8 + Math.min(8, n);
+      for (let r = 0; r < rayCount; r++) {
+        const ra = elapsed * 2.2 + (r * Math.PI * 2) / rayCount;
+        ctx.fillStyle = `hsla(${(r * 45 + elapsed * 180) % 360}, 95%, 68%, 0.24)`;
+        ctx.beginPath();
+        ctx.moveTo(moonX, moonY);
+        ctx.lineTo(moonX + Math.cos(ra - 0.09) * 520, moonY + Math.sin(ra - 0.09) * 320);
+        ctx.lineTo(moonX + Math.cos(ra + 0.09) * 520, moonY + Math.sin(ra + 0.09) * 320);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#e0fbfc';
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 38, 0, Math.PI * 2);
+      ctx.fill();
+      // Mirror facets
+      for (let row = -2; row <= 2; row++) {
+        for (let col = -2; col <= 2; col++) {
+          const fx = moonX + col * 11 + ((Math.floor(elapsed * 12) + row) % 2) * 3;
+          const fy = moonY + row * 11;
+          if (Math.hypot(fx - moonX, fy - moonY) < 33) {
+            ctx.fillStyle = `hsl(${(row * 60 + col * 50 + elapsed * 240) % 360}, 90%, 75%)`;
+            ctx.fillRect(fx - 4, fy - 4, 8, 8);
+          }
+        }
+      }
+    } else {
+      // Warm Golden Ballet Moon
+      ctx.fillStyle = 'rgba(255, 243, 176, 0.22)';
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 58, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 38, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Painted Fairytale Castle Towers & Forest Hills across backdrop (fills upper half warmly!)
+    ctx.fillStyle = n >= 4 ? 'rgba(42, 12, 68, 0.65)' : 'rgba(38, 20, 58, 0.72)';
+    ctx.beginPath();
+    ctx.moveTo(0, 275);
+    ctx.quadraticCurveTo(220, 205, 430, 255);
+    ctx.quadraticCurveTo(600, 215, 780, 255);
+    ctx.quadraticCurveTo(990, 200, W, 275);
+    ctx.closePath();
+    ctx.fill();
+
+    // Castle spires left & right of center
+    const drawCastle = (cx, cy, sc) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(sc, sc);
+      ctx.fillStyle = '#3c2559';
+      ctx.fillRect(-36, -55, 72, 65);
+      ctx.fillRect(-52, -72, 24, 82);
+      ctx.fillRect(28, -72, 24, 82);
+      ctx.fillRect(-14, -95, 28, 105);
+      // Pointed golden/rose roofs
+      ctx.fillStyle = pal.trim;
+      const spires = [[-40, -72, 16, 30], [40, -72, 16, 30], [0, -95, 19, 38]];
+      for (const [sx, sy, sw, sh] of spires) {
+        ctx.beginPath();
+        ctx.moveTo(sx - sw, sy);
+        ctx.lineTo(sx, sy - sh);
+        ctx.lineTo(sx + sw, sy);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Lit castle windows
+      ctx.fillStyle = '#ffe680';
+      for (const wx of [-40, 0, 40]) {
+        ctx.beginPath();
+        ctx.arc(wx, -44, 6, Math.PI, 0);
+        ctx.rect(wx - 6, -44, 12, 12);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+    drawCastle(370, 256, 0.95);
+    drawCastle(830, 256, 0.95);
+
+    // Sweeping Colorful Concert Beams as angry chasers accumulate (1+ chasers!)
+    if (n >= 1) {
+      const beamCount = Math.min(8, 2 + n);
+      for (let b = 0; b < beamCount; b++) {
+        const bx = 140 + (b / Math.max(1, beamCount - 1)) * 920;
+        const speed = 1.8 + n * 0.45;
+        const sway = Math.sin(elapsed * speed + b * 1.3) * (0.28 + chaosVisual * 0.35);
+        ctx.save();
+        ctx.translate(bx, 72);
+        ctx.rotate(sway);
+        const hue = (b * 55 + elapsed * (40 + n * 25)) % 360;
+        const g = ctx.createLinearGradient(0, 0, 0, 380);
+        g.addColorStop(0, `hsla(${hue}, 95%, 65%, ${0.18 + chaosVisual * 0.22})`);
+        g.addColorStop(1, `hsla(${hue}, 95%, 65%, 0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(-16, 0);
+        ctx.lineTo(16, 0);
+        ctx.lineTo(105, 380);
+        ctx.lineTo(-105, 380);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Large Ornate Hanging Chandeliers (2 grand chandeliers + inner swags filling the top!)
+    const chandelierXs = [265, 935];
+    chandelierXs.forEach((cx, idx) => {
+      ctx.save();
+      const swing = Math.sin(elapsed * (1.8 + n * 0.7) + idx * 2.1) * (0.03 + chaosVisual * 0.16);
+      ctx.translate(cx, 72);
+      ctx.rotate(swing);
+
+      ctx.strokeStyle = pal.trim;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, 56);
+      ctx.stroke();
+
+      // Crystal hub
+      ctx.fillStyle = pal.trim;
+      ctx.beginPath();
+      ctx.arc(0, 58, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let a = -3; a <= 3; a++) {
+        if (a === 0) continue;
+        const lx = a * 22;
+        const ly = 54 + Math.abs(a) * 4;
+        ctx.beginPath();
+        ctx.moveTo(0, 44);
+        ctx.quadraticCurveTo(lx * 0.55, 72, lx, ly);
+        ctx.stroke();
+
+        const bulbHue = n >= 3 ? `hsl(${(elapsed * 200 + a * 50) % 360}, 95%, 72%)` : '#fff3b0';
+        ctx.fillStyle = n >= 3 ? `hsla(${(elapsed * 200 + a * 50) % 360}, 95%, 65%, 0.4)` : 'rgba(255, 232, 140, 0.36)';
+        ctx.beginPath();
+        ctx.arc(lx, ly - 7, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = bulbHue;
+        ctx.beginPath();
+        ctx.arc(lx, ly - 7, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // Sculpted Balcony Box Curtains on Upper Left & Right Walls (eliminates dead upper corners)
+    for (const side of [-1, 1]) {
+      const bx = side === -1 ? 112 : W - 112;
+      ctx.save();
+      ctx.translate(bx, 185);
+      ctx.fillStyle = pal.dark;
+      roundRectPath(-52, -48, 104, 78, 10);
+      ctx.fill();
+      ctx.strokeStyle = pal.trim;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+      // Velvet swag inside box
+      ctx.fillStyle = pal.main;
+      ctx.beginPath();
+      ctx.moveTo(-48, -44);
+      ctx.quadraticCurveTo(0, -14, 48, -44);
+      ctx.lineTo(48, -24);
+      ctx.quadraticCurveTo(0, 8, -48, -24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // =====================================================================
+    // Tall, Deep Wooden Ballet Stage Floor (y: 268 .. 632 — huge play area!)
+    // =====================================================================
+    const floorGrad = ctx.createLinearGradient(0, 268, 0, 632);
+    floorGrad.addColorStop(0, lerpColor('#78472a', '#6a2c5c', chaosVisual * 0.45));
+    floorGrad.addColorStop(0.5, lerpColor('#9c5e37', '#87386b', chaosVisual * 0.4));
+    floorGrad.addColorStop(1, lerpColor('#5e341b', '#4d193d', chaosVisual * 0.45));
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, 268, W, 364);
+
+    // Stage back decorative balustrade / molding
+    ctx.fillStyle = '#472414';
+    ctx.fillRect(0, 264, W, 10);
+    ctx.fillStyle = pal.trim;
+    ctx.fillRect(0, 264, W, 3);
+
+    // Perspective wooden planks
+    ctx.strokeStyle = 'rgba(38, 16, 6, 0.30)';
+    ctx.lineWidth = 2;
+    for (let i = -9; i <= 9; i++) {
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5 + i * 64, 274);
+      ctx.lineTo(W * 0.5 + i * 114, 632);
+      ctx.stroke();
+    }
+
+    // Center Ballet Rosette / Stage Floor Emblem
+    ctx.save();
+    ctx.translate(600, 448);
+    ctx.scale(1, 0.45);
+    ctx.strokeStyle = n >= 3 ? pal.trim : 'rgba(255, 225, 165, 0.22)';
+    ctx.globalAlpha = n >= 3 ? 0.38 : 1;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, 145, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, 95, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // Stage Front Apron & Glowing Footlights (flash rhythmically as chasers accumulate!)
+    ctx.fillStyle = '#36190c';
+    ctx.fillRect(0, 622, W, 20);
+    for (let i = 0; i < 15; i++) {
+      const fx = 64 + i * 76.5;
+      ctx.fillStyle = '#241007';
+      ctx.beginPath();
+      ctx.arc(fx, 625, 13, Math.PI, 0);
+      ctx.fill();
+
+      let bulbCol = 'rgba(255, 220, 125, 0.7)';
+      if (n >= 1) {
+        const hue = (i * 36 + elapsed * (90 + n * 45)) % 360;
+        const pulse = 0.65 + 0.35 * Math.sin(elapsed * (6 + n * 2) + i);
+        bulbCol = n >= 3 ? `hsla(${hue}, 95%, 66%, ${pulse})` : `rgba(255, 215, 110, ${pulse})`;
+      }
+      ctx.fillStyle = bulbCol;
+      ctx.beginPath();
+      ctx.arc(fx, 624, 8, Math.PI, 0);
+      ctx.fill();
+    }
+  }
+
+  function drawCurtainsAndCrest() {
+    const pal = getCurtainColors();
+    const n = chasers.length;
+
+    // Dramatic Side Velvet Wing Curtains (Dynamically change color with accumulated chasers!)
+    const drawWing = (isRight) => {
+      ctx.save();
+      if (isRight) {
+        ctx.translate(W, 0);
+        ctx.scale(-1, 1);
+      }
+      const grad = ctx.createLinearGradient(0, 0, 74, 0);
+      grad.addColorStop(0, pal.dark);
+      grad.addColorStop(0.55, pal.main);
+      grad.addColorStop(1, pal.dark);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, 52);
+      ctx.lineTo(68, 52);
+      ctx.quadraticCurveTo(78, 210, 44, 315);
+      ctx.quadraticCurveTo(62, 465, 34, 632);
+      ctx.lineTo(0, 632);
+      ctx.closePath();
+      ctx.fill();
+
+      // Velvet fold lines
+      ctx.strokeStyle = 'rgba(0,0,0,0.28)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(24, 55);
+      ctx.quadraticCurveTo(34, 315, 16, 630);
+      ctx.stroke();
+
+      // Golden/Neon tassel tie-back
+      ctx.strokeStyle = pal.trim;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(0, 312);
+      ctx.quadraticCurveTo(28, 326, 46, 314);
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawWing(false);
+    drawWing(true);
+
+    // Lush Top Valance Swags across ceiling
+    for (let i = 0; i < 8; i++) {
+      const sx = i * (W / 8);
+      const sw = W / 8;
+      ctx.fillStyle = i % 2 === 0 ? pal.main : pal.dark;
+      ctx.beginPath();
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx + sw, 0);
+      ctx.lineTo(sx + sw, 56);
+      ctx.quadraticCurveTo(sx + sw * 0.5, 98, sx, 56);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = pal.trim;
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(sx, 56);
+      ctx.quadraticCurveTo(sx + sw * 0.5, 98, sx + sw, 56);
+      ctx.stroke();
+    }
+
+    // Visual-Only Accumulated Angry Dancer & Phase Crest at Top Center (Zero Numbers / Zero Text!)
+    // Displays glowing angry ballerina tiara icons lighting up one by one as chasers accumulate!
+    ctx.save();
+    const pulse = 1 + Math.sin(phaseBannerPulse * 9) * 0.12 * (phaseBannerPulse > 0 ? 1 : 0);
+    ctx.translate(W * 0.5, 38);
+    ctx.scale(pulse, pulse);
+    roundRectPath(-165, -24, 330, 48, 24);
+    ctx.fillStyle = 'rgba(32, 9, 22, 0.92)';
+    ctx.fill();
+    ctx.strokeStyle = pal.trim;
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // 8 Mini Dancer Tiara-Face Badges showing accumulated chasers visually!
+    const slots = 8;
+    for (let s = 0; s < slots; s++) {
+      const bx = -126 + s * 36;
+      const lit = s < n;
+      ctx.save();
+      ctx.translate(bx, 2);
+      if (lit) {
+        const bounce = Math.sin(elapsed * 12 + s) * 2.5;
+        ctx.translate(0, bounce);
+        // Glowing angry red-pink badge
+        ctx.fillStyle = '#ff3b6b';
+        ctx.beginPath();
+        ctx.arc(0, 0, 12, 0, Math.PI * 2);
+        ctx.fill();
+        // Mini golden crown
+        ctx.fillStyle = '#ffe066';
+        ctx.beginPath();
+        ctx.moveTo(-7, -9);
+        ctx.lineTo(-4, -16);
+        ctx.lineTo(0, -11);
+        ctx.lineTo(4, -16);
+        ctx.lineTo(7, -9);
+        ctx.closePath();
+        ctx.fill();
+        // Angry V-brows on icon
+        ctx.strokeStyle = '#2b0912';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-6, -3);
+        ctx.lineTo(-2, 0);
+        ctx.moveTo(6, -3);
+        ctx.lineTo(2, 0);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Ceiling Spotlight Lamp Housing
+    const rigX = W * 0.5 + (spot.x - W * 0.5) * 0.22;
+    const rigY = 72;
+    const ang = Math.atan2(spot.y - rigY, spot.x - rigX) - Math.PI * 0.5;
+    ctx.save();
+    ctx.translate(rigX, rigY);
+    ctx.rotate(ang);
+    ctx.fillStyle = '#2c2a35';
+    roundRectPath(-18, -12, 36, 40, 7);
+    ctx.fill();
+    ctx.strokeStyle = pal.trim;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.fillStyle = '#fff8c4';
+    ctx.beginPath();
+    ctx.ellipse(0, 28, 15, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Draw Oversized Expressive Stage Props (Starring HERO MOP!)
+  // =========================================================================
+  function drawProp(p, isLit) {
+    ctx.save();
+    const excited = isLit || p.happyTimer > 0;
+    const wig = excited ? Math.sin(elapsed * 15 + p.index) * 0.09 : Math.sin(elapsed * 2 + p.index) * 0.012;
+    ctx.translate(p.x, p.y - p.bounce);
+    ctx.scale(p.sc, p.sc);
+
+    // Floor contact shadow
+    ctx.fillStyle = 'rgba(18, 6, 4, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(0, 26 + p.bounce / p.sc, 36, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(wig);
+
+    // Warm spotlight aura when illuminated
+    if (isLit) {
+      ctx.fillStyle = 'rgba(255, 242, 140, 0.34)';
+      ctx.beginPath();
+      ctx.arc(0, -18, 54, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    switch (p.id) {
+      case 'mop': {
+        // STAR HERO PROP: Big expressive stage mop & shiny blue bucket near center-left!
+        // Shiny Blue Water Bucket behind/beside mop
+        ctx.fillStyle = '#2f74e0';
+        ctx.beginPath();
+        ctx.moveTo(4, -12);
+        ctx.lineTo(38, -12);
+        ctx.lineTo(32, 24);
+        ctx.lineTo(9, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#9ec5ff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(21, -12, 17, 5, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        // Soap bubbles popping above bucket!
+        ctx.fillStyle = 'rgba(220, 245, 255, 0.85)';
+        ctx.beginPath();
+        ctx.arc(16, -20 - Math.sin(elapsed * 4) * 3, 4.5, 0, Math.PI * 2);
+        ctx.arc(27, -25 - Math.cos(elapsed * 3.5) * 3, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Thick Wooden Mop Handle leaning proudly!
+        ctx.strokeStyle = '#d49a56';
+        ctx.lineWidth = 8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-8, 10);
+        ctx.lineTo(-18, -68);
+        ctx.stroke();
+        ctx.strokeStyle = '#8c5820';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Mop Grip Cap
+        ctx.fillStyle = '#ff4d6d';
+        ctx.beginPath();
+        ctx.arc(-18, -69, 6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Red Mop Clasp Collar
+        ctx.fillStyle = '#e63946';
+        roundRectPath(-22, -4, 28, 10, 4);
+        ctx.fill();
+
+        // Huge Fluffy Cream Yarn Mop Head spreading boldly on stage floor!
+        ctx.fillStyle = '#f5efe0';
+        ctx.beginPath();
+        ctx.moveTo(-22, 4);
+        ctx.quadraticCurveTo(-40, 16, -36, 27);
+        ctx.lineTo(18, 27);
+        ctx.quadraticCurveTo(22, 16, 4, 4);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = '#d8ceba';
+        ctx.lineWidth = 3.2;
+        for (let s = -4; s <= 4; s++) {
+          ctx.beginPath();
+          ctx.moveTo(-9 + s * 2.5, 5);
+          ctx.quadraticCurveTo(-10 + s * 5.5, 17, -9 + s * 6.5, 26);
+          ctx.stroke();
+        }
+
+        // Cute ribbon bow on the Hero Mop handle so it unmistakably looks like the Accidental Star!
+        ctx.fillStyle = '#ff3366';
+        ctx.beginPath();
+        ctx.ellipse(-22, -38, 8, 4.5, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(-8, -38, 8, 4.5, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(-15, -38, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'piano': {
+        ctx.fillStyle = '#3b1d0e';
+        roundRectPath(-34, -52, 68, 76, 6);
+        ctx.fill();
+        ctx.fillStyle = '#5e3019';
+        roundRectPath(-28, -45, 56, 26, 3);
+        ctx.fill();
+        // Music sheet stand
+        ctx.fillStyle = '#fff8e7';
+        ctx.fillRect(-14, -38, 28, 17);
+        // Keys
+        ctx.fillStyle = '#fffdf7';
+        ctx.fillRect(-29, -13, 58, 12);
+        ctx.fillStyle = '#1c1817';
+        for (let k = -25; k <= 21; k += 8) {
+          ctx.fillRect(k, -13, 4.5, 7.5);
+        }
+        ctx.fillStyle = '#eab64d';
+        ctx.fillRect(-8, 17, 4.5, 6);
+        ctx.fillRect(3.5, 17, 4.5, 6);
+        break;
+      }
+      case 'plant': {
+        // Large tropical stage palm/fern pot near center-right
+        ctx.fillStyle = '#c95f38';
+        ctx.beginPath();
+        ctx.moveTo(-22, -5);
+        ctx.lineTo(22, -5);
+        ctx.lineTo(16, 25);
+        ctx.lineTo(-16, 25);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#e3774f';
+        roundRectPath(-25, -12, 50, 9, 4);
+        ctx.fill();
+        const leafAngles = [-1.05, -0.62, -0.22, 0.22, 0.62, 1.05];
+        leafAngles.forEach((la, idx) => {
+          ctx.save();
+          ctx.translate(0, -12);
+          ctx.rotate(la + Math.sin(elapsed * 3.2 + idx) * 0.06);
+          ctx.fillStyle = idx % 2 === 0 ? '#2b9e52' : '#4ad678';
+          ctx.beginPath();
+          ctx.ellipse(0, -27, 10, 27, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+        break;
+      }
+      case 'ladder': {
+        ctx.strokeStyle = '#d49a4e';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(-22, 24);
+        ctx.lineTo(-6, -48);
+        ctx.lineTo(7, -48);
+        ctx.lineTo(23, 24);
+        ctx.stroke();
+        ctx.lineWidth = 4;
+        for (let r = -28; r <= 12; r += 13) {
+          ctx.beginPath();
+          ctx.moveTo(-15, r);
+          ctx.lineTo(15, r);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#ff4757';
+        roundRectPath(-10, -63, 20, 16, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.fillRect(-10, -56, 20, 4);
+        break;
+      }
+      case 'cat': {
+        ctx.fillStyle = '#c23664';
+        ctx.beginPath();
+        ctx.ellipse(0, 15, 29, 12, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.fillStyle = '#23202b';
+        ctx.beginPath();
+        ctx.ellipse(-3, 5, 19, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const headY = excited ? -13 : -5;
+        ctx.beginPath();
+        ctx.arc(11, headY, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(2, headY - 7);
+        ctx.lineTo(5, headY - 20);
+        ctx.lineTo(12, headY - 9);
+        ctx.moveTo(12, headY - 9);
+        ctx.lineTo(19, headY - 20);
+        ctx.lineTo(21, headY - 6);
+        ctx.fill();
+        ctx.fillStyle = excited ? '#ffe066' : '#a8a2b8';
+        ctx.beginPath();
+        ctx.arc(8, headY - 1, excited ? 3.2 : 1.8, 0, Math.PI * 2);
+        ctx.arc(15, headY - 1, excited ? 3.2 : 1.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#23202b';
+        ctx.lineWidth = 5.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-19, 6);
+        ctx.quadraticCurveTo(-32, -10 + Math.sin(elapsed * 5) * 7, -22, -21);
+        ctx.stroke();
+        break;
+      }
+      case 'broom': {
+        ctx.strokeStyle = '#a66d35';
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(-4, 4);
+        ctx.lineTo(7, -58);
+        ctx.stroke();
+        ctx.fillStyle = '#ecc865';
+        ctx.beginPath();
+        ctx.moveTo(-22, 4);
+        ctx.lineTo(14, 4);
+        ctx.lineTo(19, 24);
+        ctx.lineTo(-26, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#75431a';
+        roundRectPath(-23, 0, 38, 6.5, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ef476f';
+        roundRectPath(7, 6, 20, 18, 3);
+        ctx.fill();
+        break;
+      }
+      case 'kettle': {
+        ctx.fillStyle = '#6e4526';
+        roundRectPath(-22, 3, 44, 8, 3);
+        ctx.fill();
+        ctx.lineWidth = 4.5;
+        ctx.strokeStyle = '#57351c';
+        ctx.beginPath();
+        ctx.moveTo(-14, 9);
+        ctx.lineTo(-18, 24);
+        ctx.moveTo(14, 9);
+        ctx.lineTo(18, 24);
+        ctx.stroke();
+        ctx.strokeStyle = '#3b281e';
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.arc(0, -19, 14, Math.PI, 0);
+        ctx.stroke();
+        ctx.strokeStyle = '#e89638';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(13, -8);
+        ctx.quadraticCurveTo(25, -15, 26, -24);
+        ctx.stroke();
+        ctx.fillStyle = '#f2a341';
+        ctx.beginPath();
+        ctx.ellipse(0, -8, 18, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffe28a';
+        ctx.beginPath();
+        ctx.arc(-6, -12, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'bust': {
+        ctx.fillStyle = '#c4bdb0';
+        ctx.fillRect(-14, -4, 28, 27);
+        ctx.fillStyle = '#e0d9cc';
+        ctx.fillRect(-19, -8, 38, 6);
+        ctx.fillRect(-19, 19, 38, 6);
+        ctx.fillStyle = '#f7f4ee';
+        ctx.beginPath();
+        ctx.ellipse(0, -14, 20, 9, 0, Math.PI, 0);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, -31, 13, 0, Math.PI * 2);
+        ctx.fill();
+        for (let c = -2; c <= 2; c++) {
+          ctx.beginPath();
+          ctx.arc(c * 5.5, -42 + Math.abs(c), 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case 'hatrack': {
+        ctx.strokeStyle = '#734326';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 23);
+        ctx.lineTo(0, -52);
+        ctx.moveTo(0, 14);
+        ctx.lineTo(-18, 24);
+        ctx.moveTo(0, 14);
+        ctx.lineTo(18, 24);
+        ctx.moveTo(-16, -34);
+        ctx.quadraticCurveTo(0, -27, 16, -36);
+        ctx.stroke();
+        ctx.strokeStyle = '#ff3b5c';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(-11, -32);
+        ctx.quadraticCurveTo(-16, -14, -10, -1);
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(2, -56);
+        ctx.rotate(0.15);
+        ctx.fillStyle = '#262136';
+        ctx.fillRect(-12, -18, 24, 18);
+        ctx.fillRect(-19, -2, 38, 4.5);
+        ctx.fillStyle = '#ff3b5c';
+        ctx.fillRect(-12, -6, 24, 3.5);
+        ctx.restore();
+        break;
+      }
+      case 'gramophone': {
+        ctx.fillStyle = '#704623';
+        roundRectPath(-20, 4, 40, 20, 4);
+        ctx.fill();
+        ctx.fillStyle = '#211f26';
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 15, 4.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f2be49';
+        ctx.beginPath();
+        ctx.moveTo(7, 2);
+        ctx.quadraticCurveTo(20, -18, 2, -35);
+        ctx.lineTo(-20, -50);
+        ctx.lineTo(-20, -20);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#cc9225';
+        ctx.beginPath();
+        ctx.ellipse(-20, -35, 6.5, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'bass': {
+        ctx.save();
+        ctx.rotate(-0.1);
+        ctx.strokeStyle = '#3b1d0c';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -62);
+        ctx.lineTo(0, 25);
+        ctx.stroke();
+        ctx.fillStyle = '#a84420';
+        ctx.beginPath();
+        ctx.arc(0, -19, 15, 0, Math.PI * 2);
+        ctx.arc(0, 4, 21, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#f5e6cc';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(-2.5, -55);
+        ctx.lineTo(-2.5, 14);
+        ctx.moveTo(2.5, -55);
+        ctx.lineTo(2.5, 14);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'watering': {
+        ctx.strokeStyle = '#bd2a2a';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(-4, -11, 15, Math.PI * 0.7, Math.PI * 2.1);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(11, 6);
+        ctx.lineTo(28, -16);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.ellipse(29, -17, 4.5, 8, -0.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#eb3b3b';
+        roundRectPath(-18, -7, 31, 31, 6);
+        ctx.fill();
+        break;
+      }
+    }
+
+    // Rosy happy glow when receiving applause or piled with bouquets!
+    if (excited || p.bouquetCount >= 2) {
+      ctx.fillStyle = 'rgba(255, 110, 155, 0.75)';
+      ctx.beginPath();
+      ctx.arc(-12, -10, 5, 0, Math.PI * 2);
+      ctx.arc(12, -10, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Draw Large, Lush Flower Bouquets (1.45x Bigger & Vibrant!)
+  // =========================================================================
+  function drawBouquet(x, y, rot, colors, wrapColor, ribbonColor, sc = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    const s = sc * 1.38;
+    ctx.scale(s, s);
+
+    // Subtle ground drop shadow
+    ctx.fillStyle = 'rgba(15, 5, 5, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(0, 14, 14, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp Wrapping Cone
+    ctx.fillStyle = wrapColor;
+    ctx.strokeStyle = 'rgba(180, 130, 100, 0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 17);
+    ctx.lineTo(-15, -6);
+    ctx.lineTo(15, -6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Lush Green Foliage Crown
+    ctx.fillStyle = '#2dc653';
+    ctx.beginPath();
+    ctx.arc(-12, -8, 7, 0, Math.PI * 2);
+    ctx.arc(12, -8, 7, 0, Math.PI * 2);
+    ctx.arc(-6, -15, 7, 0, Math.PI * 2);
+    ctx.arc(6, -15, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5 Big Colorful Flower Blossoms
+    const blooms = [
+      [-8, -10, colors[0]],
+      [8, -10, colors[1]],
+      [-4, -16, colors[2]],
+      [5, -16, colors[0]],
+      [0, -9, colors[1]]
+    ];
+    for (const [fx, fy, col] of blooms) {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff8b8';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Big Satin Ribbon Bow
+    ctx.fillStyle = ribbonColor;
+    ctx.beginPath();
+    ctx.ellipse(-5, 6, 5.5, 3, -0.35, 0, Math.PI * 2);
+    ctx.ellipse(5, 6, 5.5, 3, 0.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Draw Ballet Dancer (Scaled Up 1.25x so Group Dance & Angry Mob Pop Clearly!)
+  // =========================================================================
+  function drawDancer(d) {
+    const isAngry = d.state === 'angry_shock' || d.state === 'chasing';
+    const isPrePose = d.state === 'prepose';
+    const isPosed = d.state === 'posed';
+
+    ctx.save();
+    ctx.translate(d.x, d.y);
+    ctx.scale(1.24, 1.24);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(18, 6, 4, 0.38)';
+    ctx.beginPath();
+    const shScale = Math.max(0.5, 1 - d.jumpY / 115);
+    ctx.ellipse(0, 18, 23 * shScale, 7.5 * shScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Red anger ring under chasing dancers so the chasing mob reads instantly!
+    if (isAngry) {
+      ctx.strokeStyle = 'rgba(255, 55, 95, 0.55)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 17, 25, 8.5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Converging countdown ring right before pose climax
+    if (isPrePose) {
+      const ratio = Math.min(1, d.timer / d.prePoseDuration);
+      const ringR = 18 + (1 - ratio) * 65;
+      ctx.strokeStyle = ratio > 0.62 ? '#ffe066' : 'rgba(255, 255, 255, 0.72)';
+      ctx.lineWidth = 3 + ratio * 3;
+      ctx.beginPath();
+      ctx.ellipse(0, 14, ringR, ringR * 0.36, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.translate(0, -d.jumpY / 1.24);
+    if (d.tumbleTimer > 0) {
+      ctx.rotate(d.spinAngle);
+    }
+
+    // Extravagant ribbons & aura when angry mob grows!
+    if ((isPrePose || isPosed) && d.posePower > 1.35) {
+      ctx.save();
+      const auraR = 36 + d.posePower * 9;
+      const auraG = ctx.createRadialGradient(0, -24, 6, 0, -24, auraR);
+      auraG.addColorStop(0, 'rgba(255, 240, 150, 0.58)');
+      auraG.addColorStop(1, 'rgba(255, 110, 190, 0)');
+      ctx.fillStyle = auraG;
+      ctx.beginPath();
+      ctx.arc(0, -24, auraR, 0, Math.PI * 2);
+      ctx.fill();
+
+      const ribbonCount = Math.min(5, Math.floor(d.posePower));
+      for (let r = 0; r < ribbonCount; r++) {
+        ctx.strokeStyle = r % 2 === 0 ? d.tutu : '#ffe066';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        const baseA = d.spinAngle + (r * Math.PI * 2) / ribbonCount;
+        ctx.moveTo(0, -26);
+        ctx.quadraticCurveTo(
+          Math.cos(baseA) * (28 + d.posePower * 8),
+          -42 - Math.sin(baseA) * 16,
+          Math.cos(baseA + 0.9) * (36 + d.posePower * 10),
+          -12 + Math.sin(baseA) * 20
+        );
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    const spinScaleX =
+      d.state === 'spinning' || isPrePose ? Math.cos(d.spinAngle) : isAngry && d.vx < -5 ? -1 : 1;
+
+    // Legs
+    ctx.strokeStyle = '#ffe5d9';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (isPosed || (isPrePose && d.timer / d.prePoseDuration > 0.76)) {
+      const split = Math.min(35, 17 + d.posePower * 5);
+      ctx.moveTo(-3, -8);
+      ctx.lineTo(-4, 17);
+      ctx.moveTo(3, -10);
+      ctx.lineTo(split, -10 - Math.min(24, d.posePower * 5));
+    } else if (isAngry) {
+      const stride = Math.sin(d.stepPhase || elapsed * 18) * 15;
+      ctx.moveTo(-4, -8);
+      ctx.lineTo(-6 + stride, 16);
+      ctx.moveTo(4, -8);
+      ctx.lineTo(6 - stride, 16);
+    } else {
+      ctx.moveTo(0, -8);
+      ctx.lineTo(0, 17);
+      ctx.moveTo(0, -6);
+      ctx.lineTo(11 * spinScaleX, 3);
+      ctx.lineTo(2, 5);
+    }
+    ctx.stroke();
+
+    // Tutu Skirt
+    ctx.fillStyle = d.tutu;
+    ctx.beginPath();
+    const tutuW = 25 + (isPosed ? Math.min(12, d.posePower * 2.5) : 0);
+    ctx.moveTo(0, -22);
+    ctx.quadraticCurveTo(-tutuW, -16, -tutuW, -7);
+    for (let f = -3; f <= 3; f++) {
+      ctx.lineTo((f / 3) * tutuW, f % 2 === 0 ? -3.5 : -8);
+    }
+    ctx.quadraticCurveTo(tutuW, -16, 0, -22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Bodice
+    ctx.fillStyle = d.tutu;
+    roundRectPath(-9, -38, 18, 19, 5);
+    ctx.fill();
+
+    // Arms
+    ctx.strokeStyle = '#ffe5d9';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    if (isAngry) {
+      const wave = Math.sin((d.stepPhase || elapsed * 16) * 1.25) * 9;
+      ctx.moveTo(-8, -34);
+      ctx.lineTo(-22, -46 + wave);
+      ctx.moveTo(8, -34);
+      ctx.lineTo(22, -46 - wave);
+    } else if (isPosed) {
+      ctx.moveTo(-8, -35);
+      ctx.quadraticCurveTo(-24, -52, -14, -64);
+      ctx.moveTo(8, -35);
+      ctx.quadraticCurveTo(24, -52, 14, -64);
+    } else {
+      ctx.moveTo(-8, -34);
+      ctx.quadraticCurveTo(-20 * spinScaleX, -48, -4 * spinScaleX, -58);
+      ctx.moveTo(8, -34);
+      ctx.quadraticCurveTo(20 * spinScaleX, -48, 4 * spinScaleX, -58);
+    }
+    ctx.stroke();
+
+    // Ballet Bun & Tiara
+    ctx.fillStyle = d.hair;
+    ctx.beginPath();
+    ctx.arc(0, -64, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = d.crownColor;
+    ctx.beginPath();
+    ctx.moveTo(-7, -58);
+    ctx.lineTo(-4, -65);
+    ctx.lineTo(0, -60);
+    ctx.lineTo(4, -66);
+    ctx.lineTo(7, -58);
+    ctx.closePath();
+    ctx.fill();
+
+    // Face
+    ctx.fillStyle = isAngry ? '#ff9eaa' : '#ffe5d9';
+    ctx.beginPath();
+    ctx.arc(0, -50, 12.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = d.hair;
+    ctx.beginPath();
+    ctx.arc(0, -53, 12.2, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.fill();
+
+    if (isAngry) {
+      // Bright furious cheeks, sharp angry V-brows, shouting mouth & comic anger mark!
+      ctx.fillStyle = '#ff1e4d';
+      ctx.beginPath();
+      ctx.arc(-8, -47, 4.5, 0, Math.PI * 2);
+      ctx.arc(8, -47, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#24080d';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(-8, -55);
+      ctx.lineTo(-2, -50.5);
+      ctx.moveTo(8, -55);
+      ctx.lineTo(2, -50.5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#24080d';
+      ctx.beginPath();
+      ctx.arc(-4.5, -49.5, 2, 0, Math.PI * 2);
+      ctx.arc(4.5, -49.5, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#7a0924';
+      ctx.beginPath();
+      ctx.arc(0, -43.5, 4, Math.PI, 0);
+      ctx.fill();
+
+      // Comic red anger lightning mark above head
+      ctx.strokeStyle = '#ff2a55';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(15, -67);
+      ctx.lineTo(21, -61);
+      ctx.lineTo(16, -59);
+      ctx.lineTo(23, -53);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#2b1820';
+      ctx.beginPath();
+      ctx.arc(-4, -50, 1.8, 0, Math.PI * 2);
+      ctx.arc(4, -50, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 120, 150, 0.45)';
+      ctx.beginPath();
+      ctx.arc(-7, -47.5, 3, 0, Math.PI * 2);
+      ctx.arc(7, -47.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#9e3b52';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, -47, 3.6, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Draw Ceiling Spotlight Cone & Draggable Ring
+  // =========================================================================
+  function drawSpotlightBeamAndRing() {
+    const rigX = W * 0.5 + (spot.x - W * 0.5) * 0.22;
+    const rigY = 86;
+
+    // Gentle theatre contrast shade outside spotlight
+    ctx.save();
+    ctx.fillStyle = 'rgba(12, 4, 15, 0.24)';
+    ctx.beginPath();
+    ctx.rect(0, 55, W, 585);
+    ctx.ellipse(spot.x, spot.y, spot.radius * 1.18, spot.radius * 0.64, 0, 0, Math.PI * 2, true);
+    ctx.fill();
+    ctx.restore();
+
+    // Bright Light Cone
+    ctx.save();
+    const beamGrad = ctx.createLinearGradient(rigX, rigY, spot.x, spot.y + 34);
+    beamGrad.addColorStop(0, 'rgba(255, 250, 200, 0.38)');
+    beamGrad.addColorStop(0.7, 'rgba(255, 244, 170, 0.20)');
+    beamGrad.addColorStop(1, 'rgba(255, 240, 155, 0.05)');
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(rigX - 15, rigY);
+    ctx.lineTo(rigX + 15, rigY);
+    ctx.lineTo(spot.x + spot.radius * 1.14, spot.y + 10);
+    ctx.lineTo(spot.x - spot.radius * 1.14, spot.y + 10);
+    ctx.closePath();
+    ctx.fill();
+
+    // Glowing Stage Circle
+    const floorGlow = ctx.createRadialGradient(spot.x, spot.y + 8, 10, spot.x, spot.y + 8, spot.radius * 1.22);
+    floorGlow.addColorStop(0, 'rgba(255, 253, 215, 0.56)');
+    floorGlow.addColorStop(0.7, 'rgba(255, 238, 135, 0.28)');
+    floorGlow.addColorStop(1, 'rgba(255, 230, 120, 0)');
+    ctx.fillStyle = floorGlow;
+    ctx.beginPath();
+    ctx.ellipse(spot.x, spot.y + 8, spot.radius * 1.22, spot.radius * 0.64, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tactile Golden Rim + Left/Right Drag Chevrons
+    const rimPulse = 1 + Math.sin(elapsed * 6) * 0.03;
+    ctx.strokeStyle = spot.dragging ? '#ffffff' : 'rgba(255, 242, 145, 0.95)';
+    ctx.lineWidth = spot.dragging ? 5 : 3.6;
+    ctx.beginPath();
+    ctx.ellipse(spot.x, spot.y + 8, spot.radius * rimPulse, spot.radius * 0.52 * rimPulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(255, 244, 165, 0.9)';
+    for (const dir of [-1, 1]) {
+      const hx = spot.x + dir * (spot.radius + 16);
+      const hy = spot.y + 8;
+      ctx.beginPath();
+      ctx.moveTo(hx + dir * 11, hy);
+      ctx.lineTo(hx - dir * 3, hy - 9);
+      ctx.lineTo(hx - dir * 3, hy + 9);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Before first touch: animated hand demonstrating dragging spotlight onto the Hero Mop!
+    if (!hasInteracted) {
+      const slideT = (Math.sin(spot.tutorialAnim * 2.4) + 1) * 0.5;
+      const demoX = lerp(600, props[2].x, slideT); // Slides directly between center & Hero Mop!
+      const demoY = spot.y + 24;
+      ctx.save();
+      ctx.translate(demoX, demoY);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#3b1d2a';
+      ctx.lineWidth = 3;
+      roundRectPath(-6, -24, 12, 26, 6);
+      ctx.fill();
+      ctx.stroke();
+      roundRectPath(-12, -6, 28, 26, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Draw 24 Audience Members with ALWAYS-VISIBLE Animated Clapping Hands!
+  // =========================================================================
+  function drawAudience(litProp) {
+    const pitGrad = ctx.createLinearGradient(0, 642, 0, H);
+    pitGrad.addColorStop(0, '#210c17');
+    pitGrad.addColorStop(1, '#0e0409');
+    ctx.fillStyle = pitGrad;
+    ctx.fillRect(0, 642, W, H - 642);
+
+    const isBigApplause = applauseTimer > 0;
+    const isMildClap = !isBigApplause && (Boolean(litProp) || chasers.length >= 1);
+
+    for (const aud of audience) {
+      ctx.save();
+      ctx.translate(aud.x, aud.y - aud.jump);
+      ctx.scale(aud.scale, aud.scale);
+
+      // Velvet Theatre Seat Back
+      ctx.fillStyle = '#571229';
+      roundRectPath(-26, -14, 52, 48, 12);
+      ctx.fill();
+      ctx.strokeStyle = '#8c2343';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Torso / Shoulders
+      ctx.fillStyle = aud.outfit;
+      ctx.beginPath();
+      ctx.ellipse(0, 18, 24, 20, 0, Math.PI, 0);
+      ctx.fill();
+
+      const lookDir = Math.max(-1, Math.min(1, (aud.lookX - aud.x) / 360));
+
+      // Head turned toward the action
+      ctx.save();
+      ctx.translate(lookDir * 5, -15);
+      ctx.fillStyle = aud.skin;
+      ctx.beginPath();
+      ctx.arc(0, 0, 15, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Hair back/crown
+      ctx.fillStyle = aud.hair;
+      ctx.beginPath();
+      ctx.arc(-lookDir * 2, -2, 15.5, Math.PI * 0.88, Math.PI * 2.12);
+      ctx.fill();
+      if (aud.style === 1) {
+        ctx.beginPath();
+        ctx.arc(-lookDir * 3, -18, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (aud.style === 3) {
+        ctx.fillStyle = '#282338';
+        ctx.fillRect(-13, -22, 26, 9);
+        ctx.fillRect(-18, -14, 36, 3.5);
+      }
+      ctx.restore();
+
+      // VISIBLE ANIMATED HANDS & ARMS FOR EVERY AUDIENCE MEMBER!
+      if (isBigApplause || isMildClap) {
+        // Raised arms clapping enthusiastically!
+        const phase = isBigApplause ? aud.clapPhase : aud.idleClapPhase * 2.2;
+        const spread = Math.abs(Math.sin(phase)) * (isBigApplause ? 17 : 10);
+        const handY = isBigApplause ? -25 - Math.abs(Math.cos(phase)) * 6 : -14;
+        const cx = lookDir * 8;
+
+        // Left & Right Forearms raised up clearly
+        ctx.strokeStyle = aud.outfit;
+        ctx.lineWidth = 7;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-17, 10);
+        ctx.lineTo(cx - 5 - spread, handY + 4);
+        ctx.moveTo(17, 10);
+        ctx.lineTo(cx + 5 + spread, handY + 4);
+        ctx.stroke();
+
+        // Big Open Clapping Hands (bright skin tone + palm fingers so clapping pops!)
+        const drawHand = (hx, hy, side) => {
+          ctx.save();
+          ctx.translate(hx, hy);
+          ctx.rotate(side * (0.2 + spread * 0.02));
+          ctx.fillStyle = aud.skin;
+          ctx.strokeStyle = '#3b1812';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 6.8, 8.8, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        };
+        drawHand(cx - 4 - spread, handY, -1);
+        drawHand(cx + 4 + spread, handY, 1);
+
+        // Golden Clap Starburst & Impact Rings right when hands smack together!
+        if (spread < (isBigApplause ? 4.8 : 2.6)) {
+          ctx.strokeStyle = isBigApplause ? '#ffe066' : 'rgba(255, 230, 130, 0.75)';
+          ctx.lineWidth = isBigApplause ? 2.6 : 1.8;
+          for (let ray = -2; ray <= 2; ray++) {
+            const ra = -Math.PI * 0.5 + ray * 0.38;
+            const r1 = 9;
+            const r2 = isBigApplause ? 19 : 14;
+            ctx.beginPath();
+            ctx.moveTo(cx + Math.cos(ra) * r1, handY - 3 + Math.sin(ra) * r1);
+            ctx.lineTo(cx + Math.cos(ra) * r2, handY - 3 + Math.sin(ra) * r2);
+            ctx.stroke();
+          }
+        }
+      } else {
+        // Ready-to-clap hands poised visibly in front of chest swaying gently to waltz!
+        const sway = Math.sin(aud.idleClapPhase) * 3.5;
+        ctx.fillStyle = aud.skin;
+        ctx.strokeStyle = '#3b1812';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.ellipse(-10 + sway, -1, 5.8, 7.2, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(10 - sway, -1, 5.8, 7.2, 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawEffects() {
+    for (const sw of shockwaves) {
+      const alpha = Math.max(0, 1 - sw.life / sw.maxLife);
+      ctx.save();
+      ctx.strokeStyle = sw.color;
+      ctx.globalAlpha = alpha * 0.8;
+      ctx.lineWidth = 4.5 * alpha + 1.5;
+      ctx.beginPath();
+      ctx.ellipse(sw.x, sw.y, sw.r, sw.r * 0.45, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const pt of particles) {
+      const alpha = Math.max(0, 1 - pt.life / pt.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(pt.x, pt.y);
+      if (pt.type === 'steam') {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size * (0.65 + (1 - alpha) * 0.75), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.type === 'confetti') {
+        ctx.rotate(pt.rot);
+        ctx.fillStyle = pt.color;
+        ctx.fillRect(-pt.size * 0.5, -pt.size * 0.32, pt.size, pt.size * 0.64);
+      } else {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        for (let k = 0; k < 8; k++) {
+          const r = k % 2 === 0 ? pt.size : pt.size * 0.42;
+          const a = (k * Math.PI) / 4;
+          if (k === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+          else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Master Render (Depth-Sorted Stage Entities + Foreground Audience & Bouquets)
+  // =========================================================================
+  function render() {
+    ctx.save();
+    if (stageShake > 0.1) {
+      const sx = (Math.random() - 0.5) * stageShake * 2;
+      const sy = (Math.random() - 0.5) * stageShake * 1.4;
+      ctx.translate(sx, sy);
+    }
+
+    drawBackdropAndFloor();
+
+    const litProp = getIlluminatedProp();
+
+    // Depth-sort all Props, Accumulated Bouquets, Performers, and Angry Chasers by Y!
+    const renderables = [];
+
+    for (const p of props) {
+      renderables.push({
+        y: p.y,
+        draw: () => drawProp(p, litProp === p)
+      });
+    }
+
+    for (const lb of landedBouquets) {
+      const host = props[lb.propIndex];
+      renderables.push({
+        y: lb.y + 8,
+        draw: () =>
+          drawBouquet(
+            lb.x,
+            lb.y - host.bounce * 0.65,
+            lb.rot,
+            lb.colors,
+            lb.wrapColor,
+            lb.ribbonColor,
+            0.95 * lb.popScale
+          )
+      });
+    }
+
+    for (const d of performers) {
+      renderables.push({
+        y: d.y + 6,
+        draw: () => drawDancer(d)
+      });
+    }
+
+    for (const c of chasers) {
+      renderables.push({
+        y: c.y + 6,
+        draw: () => drawDancer(c)
+      });
+    }
+
+    renderables.sort((a, b) => a.y - b.y);
+    for (const item of renderables) {
+      item.draw();
+    }
+
+    drawSpotlightBeamAndRing();
+    drawEffects();
+    drawCurtainsAndCrest();
+
+    drawAudience(litProp);
+
+    // Big Flying Bouquets soaring from the clapping audience onto the stage props!
+    for (const fb of flyingBouquets) {
+      if (fb.t >= 0) {
+        drawBouquet(fb.x, fb.y, fb.rot, fb.colors, fb.wrapColor, fb.ribbonColor, 1.18);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
