@@ -1,0 +1,3734 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>しずかなへやで大惨事</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1d1828;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const VW = 1280;
+  const VH = 800;
+  const UPPER_Y = 420;
+  const LOWER_Y = 668;
+  const DOOR_READY_NEED = 5; // 5個以上崩すと出口がピカピカ解放！すぐに次の部屋へ行ける
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    viewScale = Math.min(w / VW, h / VH);
+    viewOffsetX = (w - VW * viewScale) * 0.5;
+    viewOffsetY = (h - VH * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+  resize();
+
+  document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+  document.addEventListener('contextmenu', e => e.preventDefault());
+
+  // =========================================================
+  // Web Audio Synthesizer (Zero External Assets)
+  // =========================================================
+  const SFX = (() => {
+    let actx = null;
+    let muted = false;
+
+    function unlock() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) actx = new AC();
+      }
+      if (actx && actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+    }
+
+    function tone(freq, type, dur, vol = 0.14, endFreq = null, delay = 0) {
+      if (muted || !actx) return;
+      try {
+        const t0 = actx.currentTime + delay;
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, t0);
+        if (endFreq !== null) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t0 + dur);
+        }
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        osc.connect(gain);
+        gain.connect(actx.destination);
+        osc.start(t0);
+        osc.stop(t0 + dur + 0.02);
+      } catch (_) {}
+    }
+
+    function noiseBurst(dur, vol = 0.12, filterFreq = 1800, delay = 0) {
+      if (muted || !actx) return;
+      try {
+        const t0 = actx.currentTime + delay;
+        const len = Math.max(1, Math.floor(actx.sampleRate * dur));
+        const buf = actx.createBuffer(1, len, actx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+        }
+        const src = actx.createBufferSource();
+        src.buffer = buf;
+        const filt = actx.createBiquadFilter();
+        filt.type = 'bandpass';
+        filt.frequency.setValueAtTime(filterFreq, t0);
+        filt.Q.value = 1.4;
+        const gain = actx.createGain();
+        gain.gain.setValueAtTime(vol, t0);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+        src.connect(filt);
+        filt.connect(gain);
+        gain.connect(actx.destination);
+        src.start(t0);
+      } catch (_) {}
+    }
+
+    const SCALE = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00, 1046.5, 1174.7];
+
+    return {
+      unlock,
+      isMuted: () => muted,
+      toggleMute: () => { muted = !muted; if (!muted) tone(523.25, 'sine', 0.12, 0.12, 659.25); },
+      plateSlide() { tone(620, 'sine', 0.11, 0.1, 980); },
+      plateClink(pitchShift = 0) {
+        const f = 1350 + pitchShift * 95 + (Math.random() * 140 - 70);
+        tone(f, 'triangle', 0.13, 0.11, f * 0.86);
+        tone(f * 1.52, 'sine', 0.08, 0.07);
+        noiseBurst(0.07, 0.06, 3200);
+      },
+      heavyThud() {
+        tone(125, 'triangle', 0.28, 0.22, 42);
+        noiseBurst(0.18, 0.14, 420);
+      },
+      glassChime() {
+        tone(1760, 'sine', 0.2, 0.1, 1680);
+        tone(2349, 'sine', 0.18, 0.08, 2280, 0.03);
+        noiseBurst(0.09, 0.06, 4200);
+      },
+      bookFlutter() {
+        noiseBurst(0.14, 0.12, 1150);
+        tone(260, 'triangle', 0.16, 0.13, 140);
+      },
+      chainStar(step) {
+        const f = SCALE[Math.min(step, SCALE.length - 1)];
+        tone(f, 'triangle', 0.22, 0.13, f * 1.02);
+        tone(f * 2, 'sine', 0.16, 0.06, f * 2.04, 0.02);
+      },
+      guardAlert() {
+        tone(540, 'square', 0.08, 0.07, 860);
+        tone(860, 'square', 0.1, 0.07, 1080, 0.07);
+      },
+      guardSlip() {
+        tone(380, 'sine', 0.22, 0.15, 1240);
+        tone(960, 'triangle', 0.2, 0.13, 210, 0.18);
+        noiseBurst(0.15, 0.1, 900, 0.24);
+      },
+      caught() {
+        tone(440, 'sine', 0.14, 0.12, 310);
+        tone(310, 'triangle', 0.22, 0.12, 220, 0.13);
+      },
+      unlockSticker() {
+        tone(523.25, 'triangle', 0.14, 0.12);
+        tone(659.25, 'triangle', 0.14, 0.12, null, 0.08);
+        tone(783.99, 'triangle', 0.2, 0.14, null, 0.16);
+        tone(1046.5, 'sine', 0.28, 0.12, null, 0.24);
+      },
+      doorReady() {
+        const notes = [587.33, 783.99, 987.77, 1174.66];
+        notes.forEach((n, i) => tone(n, 'sine', 0.22, 0.14, n * 1.02, i * 0.06));
+      },
+      doorClear() {
+        const notes = [523.25, 659.25, 783.99, 1046.5];
+        notes.forEach((n, i) => tone(n, 'triangle', 0.22, 0.13, n * 1.01, i * 0.07));
+      },
+      shutterSnap() {
+        noiseBurst(0.05, 0.16, 4800);
+        tone(1200, 'sine', 0.05, 0.08, 600, 0.03);
+      },
+      sweatTick() {
+        tone(780, 'sine', 0.04, 0.05, 620);
+      },
+      tapPop() { tone(480, 'sine', 0.08, 0.09, 720); }
+    };
+  })();
+
+  // =========================================================
+  // 21 Rich Collectible Object Types (7 Distinct Types per Room!)
+  // =========================================================
+  const COLLECTION_TYPES = [
+    // Room 0: Museum (7 types)
+    { id: 'museum_plate',         room: 0, color: '#3b7dd8' },
+    { id: 'museum_statue',        room: 0, color: '#d9d6cf' },
+    { id: 'museum_flower_vase',   room: 0, color: '#e85d75' },
+    { id: 'museum_big_painting',  room: 0, color: '#e09f3e' },
+    { id: 'museum_crown_case',    room: 0, color: '#4cc9f0' },
+    { id: 'museum_vase',          room: 0, color: '#e6a938' },
+    { id: 'museum_dino',          room: 0, color: '#9aa7b8' },
+    // Room 1: Library (7 types)
+    { id: 'lib_plate',            room: 1, color: '#e384b1' },
+    { id: 'lib_book_tower',       room: 1, color: '#d94e4e' },
+    { id: 'lib_shelf',            room: 1, color: '#8c5332' },
+    { id: 'lib_globe',            room: 1, color: '#45a889' },
+    { id: 'lib_teacup_mound',     room: 1, color: '#6ec6ff' },
+    { id: 'lib_lamp',             room: 1, color: '#3ca35c' },
+    { id: 'lib_clock',            room: 1, color: '#b57c3c' },
+    // Room 2: Quiet Restaurant (7 types)
+    { id: 'rest_plate',           room: 2, color: '#f2c94c' },
+    { id: 'rest_teacup_mound',    room: 2, color: '#ff85a1' },
+    { id: 'rest_ice',             room: 2, color: '#74ccf4' },
+    { id: 'rest_flower_vase',     room: 2, color: '#ff6b6b' },
+    { id: 'rest_glasses',         room: 2, color: '#a8e6ff' },
+    { id: 'rest_cake',            room: 2, color: '#ff8da1' },
+    { id: 'rest_fruit_stand',     room: 2, color: '#9b5de5' }
+  ];
+
+  const ROOM_CONFIGS = [
+    {
+      wallTop: '#f2ece1',
+      wallBottom: '#dfd6c5',
+      wainscot: '#c7bba6',
+      floorA: '#d6cbb8',
+      floorB: '#cabda7',
+      carpet: '#a62c3b',
+      carpetTrim: '#e3b34c',
+      guardSpeed: 112,
+      guardCoat: '#253a6b',
+      guardCap: '#1a2a52',
+      plateCount: 9
+    },
+    {
+      wallTop: '#6e472b',
+      wallBottom: '#52331d',
+      wainscot: '#3d2413',
+      floorA: '#8c6239',
+      floorB: '#7a532e',
+      carpet: '#1f6b4a',
+      carpetTrim: '#d4af37',
+      guardSpeed: 146,
+      guardCoat: '#2c593d',
+      guardCap: '#1d3d29',
+      plateCount: 9
+    },
+    {
+      wallTop: '#f5e1df',
+      wallBottom: '#e3c5c3',
+      wainscot: '#733944',
+      floorA: '#543844',
+      floorB: '#452c36',
+      carpet: '#7d2239',
+      carpetTrim: '#f0c75e',
+      guardSpeed: 182,
+      guardCoat: '#4a1c2d',
+      guardCap: '#2e101b',
+      plateCount: 10
+    }
+  ];
+
+  // =========================================================
+  // Persistent Global Game State
+  // =========================================================
+  const collectedSet = new Set();
+  const collectedOrder = []; // Recently collected order for prominent ribbon display
+  const collectionBounce = {};
+  let totalChainStars = 0;
+  let ribbonStarPulse = 0;
+  let ribbonItemPulse = 0;
+  let showAlbum = false;
+  let albumOpenAnim = 0;
+
+  // Mini snapshot photos of messy rooms stored in top ribbon!
+  const roomPhotos = []; // { imgCanvas, roomIdx, tilt, popAnim }
+  let activeZoomPhoto = null;
+
+  let currentRoomIdx = 0;
+  let roomTime = 0;
+  let totalElapsed = 0;
+  let nextRoomGuardCount = 2; // Starts at 2 guards, escalates to 3 with chaos!
+  let screenShake = 0;
+  let transitionAnim = 0;
+  let transitionNextIdx = -1;
+  let cameraFlash = 0;
+  let doorReady = false;
+  let doorUnlockBurst = 0;
+
+  let activeChain = 0;
+  let chainTimer = 0;
+  let sweatSoundTimer = 0;
+
+  const particles = [];
+  const noiseRings = [];
+  const flyingRewards = [];
+  const roomsState = [null, null, null];
+
+  // Enlarged Protagonist Kid with Glowing Halo Ring & Tension State
+  const kid = {
+    x: 96,
+    y: LOWER_Y,
+    targetX: 96,
+    targetY: LOWER_Y,
+    facing: 1,
+    walkCycle: 0,
+    invincible: 0,
+    excited: 0,
+    tension: 0, // 0..1 based on nearest guard distance -> triggers sweat drops!
+    headingToDoor: false
+  };
+
+  let guards = [];
+
+  // =========================================================
+  // Room & Asymmetric Varied Object Construction
+  // =========================================================
+  let nextObjUid = 1;
+
+  function makeObj(opts) {
+    return {
+      uid: nextObjUid++,
+      type: opts.type,
+      x: opts.x,
+      baseX: opts.x,
+      y: opts.y,
+      aisleY: opts.aisleY,
+      w: opts.w || 58,
+      h: opts.h || 105,
+      heavy: !!opts.heavy,
+      wallItem: !!opts.wallItem,
+      isPlate: !!opts.isPlate,
+      towerId: opts.towerId || 0,
+      plateIndex: opts.plateIndex || 0,
+      state: 'intact',
+      angle: 0,
+      vAngle: 0,
+      vx: 0,
+      vy: 0,
+      fallDelay: 0,
+      wobbleAmp: 0,
+      wobblePhase: Math.random() * Math.PI * 2,
+      wobbleFreq: 1.9 + Math.random() * 1.4,
+      pullOffset: 0,
+      bounces: 0,
+      variant: opts.variant || 0
+    };
+  }
+
+  function createStackTower(objects, stands, roomIdx, towerId, centerX, aisleY, count, stackType, standKind) {
+    stands.push({ x: centerX, aisleY, roomIdx, standKind });
+    const stepH = stackType === 'lib_book_tower' ? 14 : (stackType.includes('teacup') ? 15 : 12);
+    const tableTopY = aisleY - 30;
+    for (let k = 0; k < count; k++) {
+      objects.push(makeObj({
+        type: stackType,
+        x: centerX,
+        y: tableTopY - k * stepH,
+        aisleY,
+        w: k === 0 ? 78 : 68 - (k % 2) * 3,
+        h: stepH + 2,
+        isPlate: true,
+        towerId,
+        plateIndex: k,
+        variant: k
+      }));
+    }
+  }
+
+  function buildFreshRoom(roomIdx) {
+    const cfg = ROOM_CONFIGS[roomIdx];
+    const objects = [];
+    const stands = [];
+    const clutter = [];
+
+    let upperLayout, lowerLayout, upperTower, lowerTower, wallSpecs;
+
+    if (roomIdx === 0) {
+      // Stage 0: Museum - Upper & Lower lanes have completely distinct rhythms and mixes!
+      upperTower = { x: 465, type: 'museum_plate', count: cfg.plateCount, stand: 'pedestal' };
+      upperLayout = [
+        { x: 185, type: 'museum_flower_vase',  w: 58, h: 112, heavy: false },
+        { x: 278, type: 'museum_big_painting', w: 78, h: 132, heavy: true  }, // Giant Easel Masterpiece #1
+        { x: 372, type: 'museum_statue',       w: 66, h: 144, heavy: true  }, // Marble Statue #2 (flanks plate tower!)
+        // Plate Tower at 465 (9 plates)
+        { x: 562, type: 'museum_dino',         w: 66, h: 140, heavy: true  }, // Knight Armor #3 (flanks plate tower!)
+        { x: 656, type: 'museum_crown_case',   w: 58, h: 114, heavy: false },
+        { x: 748, type: 'museum_vase',         w: 54, h: 102, heavy: false },
+        { x: 844, type: 'museum_big_painting', w: 78, h: 132, heavy: true  }, // Giant Easel Masterpiece #4
+        { x: 942, type: 'museum_flower_vase',  w: 58, h: 112, heavy: false },
+        { x: 1035,type: 'museum_crown_case',   w: 58, h: 114, heavy: false }
+      ];
+
+      lowerTower = { x: 725, type: 'museum_plate', count: cfg.plateCount, stand: 'pedestal' };
+      lowerLayout = [
+        { x: 210, type: 'museum_vase',         w: 54, h: 102, heavy: false },
+        { x: 304, type: 'museum_dino',         w: 66, h: 140, heavy: true  }, // Knight Armor #5
+        { x: 398, type: 'museum_crown_case',   w: 58, h: 114, heavy: false },
+        { x: 492, type: 'museum_flower_vase',  w: 58, h: 112, heavy: false },
+        { x: 618, type: 'museum_statue',       w: 66, h: 144, heavy: true  }, // Marble Statue #6 (left of tower!)
+        // Plate Tower at 725 (9 plates)
+        { x: 832, type: 'museum_big_painting', w: 78, h: 132, heavy: true  }, // Giant Easel #7 (right of tower!)
+        { x: 932, type: 'museum_vase',         w: 54, h: 102, heavy: false },
+        { x: 1026,type: 'museum_statue',       w: 66, h: 144, heavy: true  }  // Marble Statue #8
+      ];
+
+      wallSpecs = [
+        { x: 190, type: 'museum_big_painting', w: 92, h: 78 },
+        { x: 355, type: 'museum_vase',         w: 56, h: 68 },
+        { x: 515, type: 'museum_big_painting', w: 94, h: 80 },
+        { x: 785, type: 'museum_big_painting', w: 92, h: 78 },
+        { x: 1015,type: 'museum_crown_case',   w: 62, h: 70 }
+      ];
+    } else if (roomIdx === 1) {
+      // Stage 1: Library - Upper has 9-Book Tower, Lower has 9-Teacup & Saucer Tower!
+      upperTower = { x: 625, type: 'lib_book_tower', count: cfg.plateCount, stand: 'stool' };
+      upperLayout = [
+        { x: 188, type: 'lib_globe',           w: 58, h: 108, heavy: false },
+        { x: 282, type: 'lib_shelf',           w: 66, h: 144, heavy: true  }, // Mahogany Bookshelf #1
+        { x: 376, type: 'lib_teacup_mound',    w: 60, h: 108, heavy: false },
+        { x: 468, type: 'lib_lamp',            w: 54, h: 102, heavy: false },
+        { x: 538, type: 'lib_shelf',           w: 66, h: 144, heavy: true  }, // Bookshelf #2 (flanks Book Tower!)
+        // Book Tower at 625 (9 thick colorful books!)
+        { x: 722, type: 'lib_clock',           w: 60, h: 146, heavy: true  }, // Grandfather Clock #3 (flanks Book Tower!)
+        { x: 818, type: 'lib_globe',           w: 58, h: 108, heavy: false },
+        { x: 916, type: 'lib_shelf',           w: 66, h: 144, heavy: true  }, // Bookshelf #4
+        { x: 1018,type: 'lib_teacup_mound',    w: 60, h: 108, heavy: false }
+      ];
+
+      lowerTower = { x: 455, type: 'lib_plate', count: cfg.plateCount, stand: 'trolley' };
+      lowerLayout = [
+        { x: 205, type: 'lib_lamp',            w: 54, h: 102, heavy: false },
+        { x: 292, type: 'lib_globe',           w: 58, h: 108, heavy: false },
+        { x: 368, type: 'lib_clock',           w: 60, h: 146, heavy: true  }, // Grandfather Clock #5 (left of Saucer Tower!)
+        // Saucer & Teacup Tower at 455 (9 plates!)
+        { x: 554, type: 'lib_shelf',           w: 66, h: 144, heavy: true  }, // Bookshelf #6 (right of Saucer Tower!)
+        { x: 652, type: 'lib_teacup_mound',    w: 60, h: 108, heavy: false },
+        { x: 748, type: 'lib_globe',           w: 58, h: 108, heavy: false },
+        { x: 846, type: 'lib_shelf',           w: 66, h: 144, heavy: true  }, // Bookshelf #7
+        { x: 940, type: 'lib_lamp',            w: 54, h: 102, heavy: false },
+        { x: 1032,type: 'lib_clock',           w: 60, h: 146, heavy: true  }  // Grandfather Clock #8
+      ];
+
+      wallSpecs = [
+        { x: 190, type: 'lib_clock',           w: 62, h: 72 },
+        { x: 365, type: 'lib_globe',           w: 68, h: 70 },
+        { x: 530, type: 'lib_clock',           w: 62, h: 72 },
+        { x: 785, type: 'lib_globe',           w: 68, h: 70 },
+        { x: 1015,type: 'lib_lamp',            w: 60, h: 68 }
+      ];
+    } else {
+      // Stage 2: Quiet Restaurant - Upper has 10-Golden Plate Tower, Lower has 10-Teacup Mountain!
+      upperTower = { x: 515, type: 'rest_plate', count: cfg.plateCount, stand: 'banquet' };
+      upperLayout = [
+        { x: 186, type: 'rest_flower_vase',    w: 58, h: 114, heavy: false },
+        { x: 280, type: 'rest_cake',           w: 64, h: 126, heavy: true  }, // Giant Cake Cart #1
+        { x: 372, type: 'rest_glasses',        w: 58, h: 110, heavy: false },
+        { x: 428, type: 'rest_ice',            w: 66, h: 144, heavy: true  }, // Crystal Ice Swan #2 (left of Plate Tower!)
+        // Golden Plate Tower at 515 (10 plates!)
+        { x: 614, type: 'rest_ice',            w: 66, h: 144, heavy: true  }, // Crystal Ice Swan #3 (right of Plate Tower!)
+        { x: 710, type: 'rest_fruit_stand',    w: 60, h: 114, heavy: false },
+        { x: 806, type: 'rest_flower_vase',    w: 58, h: 114, heavy: false },
+        { x: 906, type: 'rest_cake',           w: 64, h: 126, heavy: true  }, // Giant Cake Cart #4
+        { x: 1012,type: 'rest_glasses',        w: 58, h: 110, heavy: false }
+      ];
+
+      lowerTower = { x: 685, type: 'rest_teacup_mound', count: cfg.plateCount, stand: 'banquet' };
+      lowerLayout = [
+        { x: 205, type: 'rest_fruit_stand',    w: 60, h: 114, heavy: false },
+        { x: 300, type: 'rest_ice',            w: 66, h: 144, heavy: true  }, // Ice Swan #5
+        { x: 396, type: 'rest_flower_vase',    w: 58, h: 114, heavy: false },
+        { x: 492, type: 'rest_glasses',        w: 58, h: 110, heavy: false },
+        { x: 586, type: 'rest_cake',           w: 64, h: 126, heavy: true  }, // Cake Cart #6 (left of Teacup Mountain!)
+        // Teacup Mountain Tower at 685 (10 stacked teacups!)
+        { x: 786, type: 'rest_ice',            w: 66, h: 144, heavy: true  }, // Ice Swan #7 (right of Teacup Mountain!)
+        { x: 882, type: 'rest_fruit_stand',    w: 60, h: 114, heavy: false },
+        { x: 978, type: 'rest_flower_vase',    w: 58, h: 114, heavy: false }
+      ];
+
+      wallSpecs = [
+        { x: 190, type: 'rest_flower_vase',    w: 62, h: 74 },
+        { x: 365, type: 'rest_plate',          w: 66, h: 66 },
+        { x: 530, type: 'rest_flower_vase',    w: 62, h: 74 },
+        { x: 790, type: 'rest_plate',          w: 66, h: 66 },
+        { x: 1015,type: 'rest_fruit_stand',    w: 64, h: 72 }
+      ];
+    }
+
+    upperLayout.forEach((item, idx) => {
+      objects.push(makeObj({
+        type: item.type,
+        x: item.x,
+        y: UPPER_Y,
+        aisleY: UPPER_Y,
+        w: item.w,
+        h: item.h,
+        heavy: item.heavy,
+        variant: idx
+      }));
+    });
+    createStackTower(objects, stands, roomIdx, roomIdx * 10 + 1, upperTower.x, UPPER_Y, upperTower.count, upperTower.type, upperTower.stand);
+
+    lowerLayout.forEach((item, idx) => {
+      objects.push(makeObj({
+        type: item.type,
+        x: item.x,
+        y: LOWER_Y,
+        aisleY: LOWER_Y,
+        w: item.w,
+        h: item.h,
+        heavy: item.heavy,
+        variant: idx + 10
+      }));
+    });
+    createStackTower(objects, stands, roomIdx, roomIdx * 10 + 2, lowerTower.x, LOWER_Y, lowerTower.count, lowerTower.type, lowerTower.stand);
+
+    wallSpecs.forEach((ws, idx) => {
+      objects.push(makeObj({
+        type: ws.type,
+        x: ws.x,
+        y: 196,
+        aisleY: 266,
+        w: ws.w,
+        h: ws.h,
+        wallItem: true,
+        variant: idx + 20
+      }));
+    });
+
+    return {
+      roomIdx,
+      objects,
+      stands,
+      clutter,
+      brokenCount: 0,
+      totalCount: objects.length
+    };
+  }
+
+  function ensureRoomLoaded(roomIdx, restockIfCleared = false) {
+    if (!roomsState[roomIdx]) {
+      roomsState[roomIdx] = buildFreshRoom(roomIdx);
+      return;
+    }
+    if (restockIfCleared) {
+      const st = roomsState[roomIdx];
+      const intactCount = st.objects.filter(o => o.state === 'intact').length;
+      if (intactCount < 20) {
+        const fresh = buildFreshRoom(roomIdx);
+        st.objects.forEach(o => {
+          if (o.state === 'fallen' && st.clutter.length < 260) {
+            st.clutter.push({
+              x: o.x + (Math.random() * 26 - 13),
+              y: o.aisleY + (Math.random() * 18 - 8),
+              color: getObjectAccentColor(o.type),
+              kind: getClutterKind(o.type, o.isPlate),
+              angle: Math.random() * Math.PI,
+              size: o.isPlate ? 11 : 15
+            });
+          }
+        });
+        fresh.clutter = st.clutter;
+        roomsState[roomIdx] = fresh;
+      }
+    }
+  }
+
+  function getObjectAccentColor(type) {
+    const found = COLLECTION_TYPES.find(t => t.id === type);
+    return found ? found.color : '#d9c7a3';
+  }
+
+  function getClutterKind(type, isPlate) {
+    if (type.includes('book') || type === 'lib_shelf') return 'book';
+    if (type.includes('flower')) return 'petal';
+    if (type === 'rest_cake' || type === 'rest_fruit_stand') return 'cream';
+    if (isPlate || type.includes('teacup')) return 'shard';
+    return 'debris';
+  }
+
+  // Always start with at least 2 guards! Maximum 3 guards.
+  function spawnGuards(count, roomIdx) {
+    const capped = Math.max(2, Math.min(3, count));
+    guards = [];
+    const presets = [
+      { x: 880, y: UPPER_Y, minX: 215, maxX: 1055, dir: -1 },
+      { x: 820, y: LOWER_Y, minX: 240, maxX: 1045, dir: -1 },
+      { x: 420, y: UPPER_Y, minX: 200, maxX: 1035, dir: 1  }
+    ];
+    for (let i = 0; i < capped; i++) {
+      const p = presets[i];
+      guards.push({
+        id: i,
+        roomIdx,
+        x: p.x,
+        y: p.y,
+        homeY: p.y,
+        minX: p.minX,
+        maxX: p.maxX,
+        dir: p.dir,
+        state: 'patrol',
+        stateTimer: 1.5 + i * 0.9,
+        pauseTimer: 0,
+        lookDir: p.dir,
+        noiseX: p.x,
+        noiseY: p.y,
+        slipVx: 0,
+        slipJump: 0,
+        slipAngle: 0,
+        slipImmunity: 0,
+        walkCycle: i * 1.7
+      });
+    }
+  }
+
+  function enterRoom(roomIdx, guardCount, restock = false) {
+    currentRoomIdx = roomIdx;
+    ensureRoomLoaded(roomIdx, restock);
+    roomTime = 0;
+    activeChain = 0;
+    chainTimer = 0;
+    doorReady = roomsState[roomIdx].brokenCount >= DOOR_READY_NEED;
+    doorUnlockBurst = 0;
+    kid.x = 96;
+    kid.y = LOWER_Y;
+    kid.targetX = 96;
+    kid.targetY = LOWER_Y;
+    kid.facing = 1;
+    kid.invincible = 1.3;
+    kid.tension = 0;
+    kid.headingToDoor = false;
+    spawnGuards(guardCount, roomIdx);
+    updateGuardEscalation();
+  }
+
+  function updateGuardEscalation() {
+    const st = roomsState[currentRoomIdx];
+    if (!st) return;
+    const broken = st.objects.filter(o => o.state !== 'intact').length + Math.floor(st.clutter.length * 0.25);
+    if (broken >= 11) {
+      nextRoomGuardCount = 3;
+    } else {
+      nextRoomGuardCount = 2;
+    }
+  }
+
+  // Capture a snapshot photo of the messy room before moving to the next room!
+  function captureMessyRoomPhoto() {
+    const snapW = 144;
+    const snapH = 90;
+    const off = document.createElement('canvas');
+    off.width = snapW;
+    off.height = snapH;
+    const octx = off.getContext('2d');
+
+    // Render current room scene without HUD onto miniature Polaroid canvas
+    const srcX = Math.max(0, Math.floor(viewOffsetX * dpr));
+    const srcY = Math.max(0, Math.floor((viewOffsetY + 76 * viewScale) * dpr));
+    const srcW = Math.min(canvas.width - srcX, Math.floor(1140 * viewScale * dpr));
+    const srcH = Math.min(canvas.height - srcY, Math.floor((VH - 86) * viewScale * dpr));
+    if (srcW > 10 && srcH > 10) {
+      octx.drawImage(canvas, srcX, srcY, srcW, srcH, 0, 0, snapW, snapH);
+    }
+
+    roomPhotos.push({
+      img: off,
+      roomIdx: currentRoomIdx,
+      tilt: (roomPhotos.length % 2 === 0 ? -1 : 1) * (0.04 + (roomPhotos.length % 3) * 0.02),
+      popAnim: 1.0
+    });
+    if (roomPhotos.length > 4) {
+      roomPhotos.shift();
+    }
+    cameraFlash = 1.0;
+    SFX.shutterSnap();
+  }
+
+  // Initialize Stage 0 (Museum) with 2 Guards right from the start!
+  enterRoom(0, 2, false);
+
+  // =========================================================
+  // Collection, Chain Stars & Door Readiness
+  // =========================================================
+  function registerBrokenObject(obj, chainStep) {
+    const st = roomsState[currentRoomIdx];
+    st.brokenCount++;
+
+    // Unlock & highlight Exit Door once DOOR_READY_NEED (5) objects are toppled!
+    if (!doorReady && st.brokenCount >= DOOR_READY_NEED) {
+      doorReady = true;
+      doorUnlockBurst = 1.0;
+      kid.excited = 1.1;
+      kid.facing = 1; // Protagonist turns toward the glowing green exit!
+      SFX.doorReady();
+      for (let i = 0; i < 18; i++) {
+        particles.push({
+          kind: 'star',
+          x: 1170,
+          y: 440 + Math.random() * 190,
+          vx: -70 - Math.random() * 160,
+          vy: -90 + Math.random() * 180,
+          size: 10 + Math.random() * 8,
+          color: i % 2 === 0 ? '#00e676' : '#fff176',
+          life: 0.9,
+          maxLife: 0.9
+        });
+      }
+    }
+
+    const clutterCount = obj.heavy ? 5 : (obj.isPlate ? 2 : 3);
+    for (let i = 0; i < clutterCount; i++) {
+      if (st.clutter.length < 300) {
+        st.clutter.push({
+          x: obj.x + (Math.random() * 68 - 34),
+          y: (obj.wallItem ? 280 : obj.aisleY) + (Math.random() * 24 - 10),
+          color: getObjectAccentColor(obj.type),
+          kind: getClutterKind(obj.type, obj.isPlate),
+          angle: Math.random() * Math.PI * 2,
+          size: obj.isPlate ? 8 + Math.random() * 5 : 10 + Math.random() * 8
+        });
+      }
+    }
+
+    const burstY = obj.wallItem ? obj.y : obj.aisleY - 22;
+    for (let i = 0; i < (obj.heavy ? 14 : 7); i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 60 + Math.random() * (obj.heavy ? 220 : 140);
+      particles.push({
+        kind: i % 3 === 0 ? 'star' : 'puff',
+        x: obj.x + (Math.random() * 24 - 12),
+        y: burstY,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 60,
+        size: obj.heavy ? 9 + Math.random() * 7 : 6 + Math.random() * 5,
+        color: i % 2 === 0 ? '#ffd954' : getObjectAccentColor(obj.type),
+        life: 0.55 + Math.random() * 0.35,
+        maxLife: 0.9
+      });
+    }
+
+    // Collection Picture Unlock -> flies directly into the bright top ribbon!
+    if (!collectedSet.has(obj.type)) {
+      collectedSet.add(obj.type);
+      collectedOrder.push(obj.type);
+      collectionBounce[obj.type] = 1.0;
+      SFX.unlockSticker();
+      const slotIdx = Math.min(6, collectedOrder.length - 1);
+      flyingRewards.push({
+        kind: 'sticker',
+        objType: obj.type,
+        x: obj.x,
+        y: burstY - 20,
+        startX: obj.x,
+        startY: burstY - 20,
+        targetX: 112 + slotIdx * 42,
+        targetY: 38,
+        t: 0,
+        dur: 0.88
+      });
+    } else {
+      // Even already-collected types briefly bounce their icon in the top ribbon!
+      collectionBounce[obj.type] = 0.7;
+    }
+
+    // Chain Reaction Star -> flies into the big star showcase in the bright top ribbon!
+    if (chainStep >= 2) {
+      const starsToGive = chainStep >= 8 ? 3 : (chainStep >= 4 ? 2 : 1);
+      SFX.chainStar(chainStep - 2);
+      for (let s = 0; s < starsToGive; s++) {
+        flyingRewards.push({
+          kind: 'star',
+          x: obj.x + (s - (starsToGive - 1) * 0.5) * 26,
+          y: burstY - 30,
+          startX: obj.x + (s - (starsToGive - 1) * 0.5) * 26,
+          startY: burstY - 30,
+          targetX: 470 + ((totalChainStars + s) % 8) * 24,
+          targetY: 38,
+          t: -s * 0.08,
+          dur: 0.75
+        });
+      }
+      const displayStars = Math.min(chainStep, 8);
+      for (let c = 0; c < displayStars; c++) {
+        const fanAngle = -Math.PI * 0.85 + (displayStars > 1 ? (c / (displayStars - 1)) * Math.PI * 0.7 : Math.PI * 0.35);
+        particles.push({
+          kind: 'chain_badge',
+          x: obj.x + Math.cos(fanAngle) * (24 + displayStars * 3),
+          y: burstY - 36 + Math.sin(fanAngle) * 22,
+          vx: Math.cos(fanAngle) * 25,
+          vy: -48,
+          size: 12 + Math.min(chainStep, 10) * 1.15,
+          color: chainStep >= 6 ? '#ff6bcb' : '#ffd43b',
+          life: 0.85,
+          maxLife: 0.85
+        });
+      }
+    }
+
+    updateGuardEscalation();
+  }
+
+  function emitNoise(x, y, radius, loudness = 1) {
+    noiseRings.push({ x, y, r: 18, maxR: radius, alpha: 0.85 });
+    let alertedAny = false;
+    guards.forEach(g => {
+      if (g.state === 'slipping' || g.state === 'dizzy') return;
+      const d = Math.hypot(g.x - x, g.y - y);
+      if (d <= radius * 1.25 || loudness >= 2) {
+        g.noiseX = x;
+        g.noiseY = y;
+        if (g.state !== 'run_noise' && g.state !== 'alert') {
+          g.state = 'alert';
+          g.stateTimer = 0.24;
+          alertedAny = true;
+        }
+      }
+    });
+    if (alertedAny) SFX.guardAlert();
+  }
+
+  function bumpChain() {
+    activeChain++;
+    chainTimer = 1.85;
+    return activeChain;
+  }
+
+  // =========================================================
+  // Object Interactions: Tip, Pull Stack Tower, Shockwave
+  // =========================================================
+  function tipObject(obj, dir, fromChain = false) {
+    if (obj.state !== 'intact') return;
+    if (obj.isPlate) {
+      nudgeOrCollapseTowerPlate(obj, dir);
+      return;
+    }
+
+    const step = fromChain ? bumpChain() : (activeChain = Math.max(1, activeChain + 1), chainTimer = 1.85, activeChain);
+
+    if (obj.wallItem) {
+      obj.state = 'fallen';
+      obj.angle = (dir || 1) * (0.38 + Math.random() * 0.22);
+      obj.wobbleAmp = 0.14;
+      SFX.plateClink(1);
+      registerBrokenObject(obj, step);
+      emitNoise(obj.x, UPPER_Y, 280, 1);
+      return;
+    }
+
+    let fallDir = dir;
+    if (!fallDir) {
+      const st = roomsState[currentRoomIdx];
+      let bestDist = 999;
+      let bestSign = kid.x <= obj.x ? 1 : -1;
+      st.objects.forEach(other => {
+        if (other === obj || other.state !== 'intact' || other.wallItem) return;
+        if (Math.abs(other.aisleY - obj.aisleY) > 25) return;
+        const dx = other.x - obj.x;
+        if (Math.abs(dx) > 10 && Math.abs(dx) < bestDist) {
+          bestDist = Math.abs(dx);
+          bestSign = dx > 0 ? 1 : -1;
+        }
+      });
+      fallDir = bestSign;
+    }
+
+    obj.state = 'falling';
+    obj.vAngle = fallDir * (obj.heavy ? 2.6 : 3.6);
+    if (obj.type.includes('glasses') || obj.type.includes('ice') || obj.type.includes('crown') || obj.type.includes('teacup')) {
+      SFX.glassChime();
+    } else if (obj.type.includes('book') || obj.type === 'lib_shelf') {
+      SFX.bookFlutter();
+    } else if (obj.heavy) {
+      SFX.heavyThud();
+    } else {
+      SFX.plateClink(0);
+    }
+
+    registerBrokenObject(obj, step);
+    emitNoise(obj.x, obj.aisleY, obj.heavy ? 460 : 320, obj.heavy ? 2 : 1);
+  }
+
+  function pullOutPlate(plateObj, pullDir) {
+    if (plateObj.state !== 'intact' && plateObj.state !== 'pulled') return;
+    const st = roomsState[currentRoomIdx];
+    const dir = pullDir >= 0 ? 1 : -1;
+
+    plateObj.state = 'flying';
+    plateObj.vx = dir * 430;
+    plateObj.vy = -95;
+    plateObj.vAngle = dir * 8.5;
+    if (plateObj.type === 'lib_book_tower') SFX.bookFlutter();
+    else SFX.plateSlide();
+
+    const firstStep = bumpChain();
+    registerBrokenObject(plateObj, firstStep);
+
+    const towerPlates = st.objects
+      .filter(o => o.isPlate && o.towerId === plateObj.towerId && o.state === 'intact' && o.plateIndex > plateObj.plateIndex)
+      .sort((a, b) => a.plateIndex - b.plateIndex);
+
+    towerPlates.forEach((upper, idx) => {
+      upper.state = 'tower_fall';
+      upper.fallDelay = 0.05 + idx * 0.032;
+      const scatterSign = idx % 2 === 0 ? -dir : dir;
+      upper.vx = scatterSign * (44 + ((idx * 37) % 110));
+      upper.vy = -28;
+      upper.vAngle = scatterSign * (4 + (idx % 4));
+    });
+
+    screenShake = Math.max(screenShake, 8);
+    emitNoise(plateObj.baseX, plateObj.aisleY, 640, 3);
+  }
+
+  function nudgeOrCollapseTowerPlate(plateObj, dir) {
+    plateObj.pullOffset += (dir || 1) * 16;
+    plateObj.x = plateObj.baseX + plateObj.pullOffset;
+    if (plateObj.type === 'lib_book_tower') SFX.bookFlutter();
+    else SFX.plateClink(plateObj.plateIndex);
+
+    const st = roomsState[currentRoomIdx];
+    st.objects.forEach(o => {
+      if (o.isPlate && o.towerId === plateObj.towerId && o.state === 'intact') {
+        o.wobbleAmp = 0.12;
+      }
+    });
+    if (Math.abs(plateObj.pullOffset) >= 30) {
+      pullOutPlate(plateObj, Math.sign(plateObj.pullOffset) || 1);
+    }
+  }
+
+  // =========================================================
+  // Touch / Pointer Input Handling (Tap & Drag Only, Zero Text)
+  // =========================================================
+  let activeDrag = null;
+  let tutorialTimer = 2.5;
+
+  function toStageCoords(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function triggerRoomAdvance() {
+    if (transitionAnim > 0) return;
+    // Snap a Polaroid photo of the room's mess right before leaving!
+    render();
+    captureMessyRoomPhoto();
+    SFX.doorClear();
+    transitionAnim = 1.0;
+    transitionNextIdx = (currentRoomIdx + 1) % ROOM_CONFIGS.length;
+    for (let i = 0; i < 22; i++) {
+      particles.push({
+        kind: 'star',
+        x: 1175,
+        y: 525 + (Math.random() * 100 - 50),
+        vx: -80 - Math.random() * 200,
+        vy: -140 + Math.random() * 180,
+        size: 10 + Math.random() * 8,
+        color: i % 2 === 0 ? '#69f0ae' : '#ffd740',
+        life: 0.85,
+        maxLife: 0.85
+      });
+    }
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    SFX.unlock();
+    const p = toStageCoords(e.clientX, e.clientY);
+
+    if (activeZoomPhoto) {
+      activeZoomPhoto = null;
+      SFX.tapPop();
+      return;
+    }
+
+    if (showAlbum) {
+      handleAlbumTap(p.x, p.y);
+      return;
+    }
+
+    if (transitionAnim > 0) return;
+
+    // 1. Unified Bright Top Ribbon Interactions (y <= 78)
+    if (p.y <= 78) {
+      // Mute speaker toggle on right end of ribbon (x: 1205..1270)
+      if (p.x >= 1200) {
+        SFX.toggleMute();
+        return;
+      }
+      // Mini Polaroid Mess Photos in ribbon (x: 915..1120) -> tap to admire zoomed snapshot!
+      if (roomPhotos.length > 0 && p.x >= 910 && p.x <= 1125) {
+        const idx = Math.min(roomPhotos.length - 1, Math.max(0, Math.floor((p.x - 915) / 50)));
+        activeZoomPhoto = roomPhotos[idx];
+        SFX.tapPop();
+        return;
+      }
+      // Collection Picture Showcase (x: 20..410) -> opens full 21-item Sticker Album!
+      if (p.x >= 18 && p.x <= 415) {
+        showAlbum = true;
+        SFX.tapPop();
+        return;
+      }
+      return;
+    }
+
+    // 2. Exit Door on Right Wall (x >= 1110, y: 295..730) -> Kid sprints joyfully to the door!
+    if (p.x >= 1110 && p.y >= 295 && p.y <= 730) {
+      kid.targetX = 1195;
+      kid.targetY = 550;
+      kid.headingToDoor = true;
+      kid.excited = 0.9;
+      kid.facing = 1;
+      SFX.tapPop();
+      return;
+    }
+
+    // 3. Direct Enlarged Kid drag check (radius enlarged to 68 for big character + halo)
+    if (Math.hypot(p.x - kid.x, p.y - (kid.y - 44)) < 68) {
+      activeDrag = { mode: 'kid', pointerId: e.pointerId, startX: p.x, startY: p.y };
+      kid.headingToDoor = false;
+      return;
+    }
+
+    const st = roomsState[currentRoomIdx];
+
+    // 4. Stack Towers (Plate Tower / Book Tower / Teacup Mountain)
+    let bestPlate = null;
+    let bestPlateDist = 999;
+    st.objects.forEach(o => {
+      if (!o.isPlate || (o.state !== 'intact' && o.state !== 'pulled')) return;
+      const dx = Math.abs(p.x - o.x);
+      const dy = Math.abs(p.y - o.y);
+      const padX = o.plateIndex <= 2 ? 56 : 44;
+      const padY = o.plateIndex <= 2 ? 24 : 15;
+      if (dx <= padX && dy <= padY) {
+        const score = dy + o.plateIndex * 4.5;
+        if (score < bestPlateDist) {
+          bestPlateDist = score;
+          bestPlate = o;
+        }
+      }
+    });
+
+    if (bestPlate) {
+      bestPlate.state = 'pulled';
+      activeDrag = {
+        mode: 'plate',
+        obj: bestPlate,
+        pointerId: e.pointerId,
+        startX: p.x,
+        startY: p.y,
+        initOffset: bestPlate.pullOffset,
+        moved: false
+      };
+      nudgeKidNear(bestPlate.baseX, bestPlate.aisleY);
+      return;
+    }
+
+    // 5. Other intact room objects
+    let hitObj = null;
+    let bestDist = 999;
+    st.objects.forEach(o => {
+      if (o.isPlate || o.state !== 'intact') return;
+      const cx = o.x;
+      const cy = o.wallItem ? o.y : o.aisleY - o.h * 0.5;
+      const hw = o.w * 0.5 + 24;
+      const hh = o.h * 0.5 + 24;
+      if (Math.abs(p.x - cx) <= hw && Math.abs(p.y - cy) <= hh) {
+        const d = Math.hypot(p.x - cx, p.y - cy);
+        if (d < bestDist) {
+          bestDist = d;
+          hitObj = o;
+        }
+      }
+    });
+
+    if (hitObj) {
+      activeDrag = {
+        mode: 'object',
+        obj: hitObj,
+        pointerId: e.pointerId,
+        startX: p.x,
+        startY: p.y,
+        tipped: false
+      };
+      nudgeKidNear(hitObj.x, hitObj.wallItem ? UPPER_Y : hitObj.aisleY);
+      return;
+    }
+
+    // 6. Tap/Drag empty floor -> move Kid (dragging into right doorway also triggers exit!)
+    kid.headingToDoor = p.x >= 1115;
+    kid.targetX = Math.max(76, Math.min(1205, p.x));
+    kid.targetY = kid.headingToDoor ? 550 : (p.y < 535 ? UPPER_Y : LOWER_Y);
+    activeDrag = { mode: 'kid', pointerId: e.pointerId, startX: p.x, startY: p.y };
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!activeDrag || activeDrag.pointerId !== e.pointerId) return;
+    const p = toStageCoords(e.clientX, e.clientY);
+
+    if (activeDrag.mode === 'kid') {
+      kid.headingToDoor = p.x >= 1115;
+      kid.targetX = Math.max(76, Math.min(1205, p.x));
+      kid.targetY = kid.headingToDoor ? 550 : (p.y < 535 ? UPPER_Y : LOWER_Y);
+    } else if (activeDrag.mode === 'plate') {
+      const o = activeDrag.obj;
+      if (o.state !== 'pulled' && o.state !== 'intact') return;
+      const dx = p.x - activeDrag.startX;
+      if (Math.abs(dx) > 6) activeDrag.moved = true;
+      o.pullOffset = activeDrag.initOffset + dx;
+      o.x = o.baseX + o.pullOffset;
+
+      const st = roomsState[currentRoomIdx];
+      st.objects.forEach(up => {
+        if (up.isPlate && up.towerId === o.towerId && up.state === 'intact' && up.plateIndex > o.plateIndex) {
+          up.x = up.baseX + Math.sin(up.plateIndex * 1.3) * Math.min(10, Math.abs(o.pullOffset) * 0.25);
+        }
+      });
+
+      if (Math.abs(o.pullOffset) >= 36) {
+        pullOutPlate(o, Math.sign(o.pullOffset) || 1);
+        activeDrag = null;
+      }
+    } else if (activeDrag.mode === 'object') {
+      const dx = p.x - activeDrag.startX;
+      if (!activeDrag.tipped && Math.abs(dx) >= 16) {
+        activeDrag.tipped = true;
+        tipObject(activeDrag.obj, dx > 0 ? 1 : -1, false);
+        activeDrag = null;
+      }
+    }
+  });
+
+  function finishPointer(e) {
+    if (!activeDrag || activeDrag.pointerId !== e.pointerId) return;
+    if (activeDrag.mode === 'plate') {
+      const o = activeDrag.obj;
+      if (o.state === 'pulled') {
+        o.state = 'intact';
+        if (!activeDrag.moved) {
+          nudgeOrCollapseTowerPlate(o, kid.x <= o.baseX ? 1 : -1);
+        } else if (Math.abs(o.pullOffset) >= 24) {
+          pullOutPlate(o, Math.sign(o.pullOffset) || 1);
+        }
+      }
+    } else if (activeDrag.mode === 'object' && !activeDrag.tipped) {
+      tipObject(activeDrag.obj, 0, false);
+    }
+    activeDrag = null;
+  }
+
+  canvas.addEventListener('pointerup', finishPointer);
+  canvas.addEventListener('pointercancel', finishPointer);
+
+  function nudgeKidNear(actX, actY) {
+    kid.excited = 0.55;
+    if (!kid.headingToDoor) {
+      const offset = kid.x <= actX ? -100 : 100;
+      kid.targetX = Math.max(90, Math.min(1080, actX + offset));
+      kid.targetY = actY;
+    }
+  }
+
+  function handleAlbumTap(px, py) {
+    if (Math.hypot(px - 1095, py - 122) <= 46 || px < 155 || px > 1125 || py < 85 || py > 725) {
+      showAlbum = false;
+      SFX.tapPop();
+      return;
+    }
+    // 7 columns x 3 rows grid (21 items!)
+    const startX = 198;
+    const startY = 172;
+    const cellW = 128;
+    const cellH = 166;
+    for (let i = 0; i < COLLECTION_TYPES.length; i++) {
+      const col = i % 7;
+      const row = Math.floor(i / 7);
+      const cx = startX + col * cellW + 56;
+      const cy = startY + row * cellH + 64;
+      if (Math.abs(px - cx) <= 58 && Math.abs(py - cy) <= 62) {
+        const item = COLLECTION_TYPES[i];
+        if (collectedSet.has(item.id)) {
+          collectionBounce[item.id] = 1.0;
+          if (item.id.includes('book') || item.id === 'lib_shelf') SFX.bookFlutter();
+          else if (item.id.includes('plate')) SFX.plateClink(2);
+          else if (item.id.includes('statue') || item.id.includes('clock')) SFX.heavyThud();
+          else SFX.glassChime();
+        }
+        return;
+      }
+    }
+  }
+
+  // =========================================================
+  // Physics, Domino Chain, Time Phases & Guard AI Update
+  // =========================================================
+  function getTimePhase() {
+    if (roomTime < 14) return 0;
+    if (roomTime < 28) return 1;
+    return 2;
+  }
+
+  function update(dt) {
+    totalElapsed += dt;
+    tutorialTimer += dt;
+
+    if (showAlbum) {
+      albumOpenAnim = Math.min(1, albumOpenAnim + dt * 7);
+    } else {
+      albumOpenAnim = Math.max(0, albumOpenAnim - dt * 8);
+    }
+
+    ribbonStarPulse = Math.max(0, ribbonStarPulse - dt * 3.5);
+    ribbonItemPulse = Math.max(0, ribbonItemPulse - dt * 3.5);
+    doorUnlockBurst = Math.max(0, doorUnlockBurst - dt * 1.4);
+    cameraFlash = Math.max(0, cameraFlash - dt * 2.8);
+    screenShake = Math.max(0, screenShake - dt * 24);
+
+    roomPhotos.forEach(ph => {
+      ph.popAnim = Math.max(0, ph.popAnim - dt * 2.2);
+    });
+    Object.keys(collectionBounce).forEach(k => {
+      collectionBounce[k] = Math.max(0, collectionBounce[k] - dt * 2.8);
+    });
+
+    if (transitionAnim > 0) {
+      const prev = transitionAnim;
+      transitionAnim = Math.max(0, transitionAnim - dt * 1.55);
+      if (prev > 0.5 && transitionAnim <= 0.5 && transitionNextIdx >= 0) {
+        enterRoom(transitionNextIdx, nextRoomGuardCount, true);
+        transitionNextIdx = -1;
+      }
+      updateParticlesAndRewards(dt);
+      return;
+    }
+
+    const prevPhase = getTimePhase();
+    roomTime += dt;
+    const curPhase = getTimePhase();
+    if (prevPhase < 2 && curPhase === 2 && guards.length < 3 && roomsState[currentRoomIdx].brokenCount >= 5) {
+      guards.push({
+        id: guards.length,
+        roomIdx: currentRoomIdx,
+        x: 1135,
+        y: LOWER_Y,
+        homeY: LOWER_Y,
+        minX: 215,
+        maxX: 1055,
+        dir: -1,
+        state: 'patrol',
+        stateTimer: 2.0,
+        pauseTimer: 0,
+        lookDir: -1,
+        noiseX: 600,
+        noiseY: LOWER_Y,
+        slipVx: 0,
+        slipJump: 0,
+        slipAngle: 0,
+        slipImmunity: 0.5,
+        walkCycle: 0
+      });
+      SFX.guardAlert();
+    }
+
+    if (chainTimer > 0) {
+      chainTimer -= dt;
+      if (chainTimer <= 0) activeChain = 0;
+    }
+
+    // Update Kid Movement & Door Guidance
+    kid.invincible = Math.max(0, kid.invincible - dt);
+    kid.excited = Math.max(0, kid.excited - dt);
+    const kdx = kid.targetX - kid.x;
+    const kdy = kid.targetY - kid.y;
+    const kdist = Math.hypot(kdx, kdy);
+    if (kdist > 4) {
+      const kspd = kid.headingToDoor ? 395 : 300;
+      const step = Math.min(kdist, kspd * dt);
+      kid.x += (kdx / kdist) * step;
+      kid.y += (kdy / kdist) * step;
+      if (Math.abs(kdx) > 2) kid.facing = kdx > 0 ? 1 : -1;
+      kid.walkCycle += dt * 13.5;
+    } else {
+      kid.walkCycle += dt * 2.4;
+      // When door is ready and Kid is standing still, Kid eagerly looks toward the right Exit Door!
+      if (doorReady) kid.facing = 1;
+    }
+
+    // Compute Proximity Tension between Kid and Guards (drives pictorial sweat drops!)
+    let closestGuardDist = 9999;
+    guards.forEach(g => {
+      if (g.state === 'dizzy' || g.state === 'slipping') return;
+      const d = Math.hypot(g.x - kid.x, (g.y - kid.y) * 1.15);
+      if (d < closestGuardDist) closestGuardDist = d;
+    });
+    const rawTension = (kid.x <= 135 || kid.invincible > 0)
+      ? 0
+      : Math.max(0, Math.min(1, (290 - closestGuardDist) / 180));
+    kid.tension += (rawTension - kid.tension) * Math.min(1, dt * 10);
+
+    if (kid.tension > 0.45) {
+      sweatSoundTimer -= dt;
+      if (sweatSoundTimer <= 0) {
+        sweatSoundTimer = 0.45 - kid.tension * 0.2;
+        SFX.sweatTick();
+      }
+    }
+
+    // Check if Kid entered the Right Green Exit Door!
+    if (kid.x >= 1132 && kid.y >= 320 && kid.y <= 720) {
+      triggerRoomAdvance();
+      return;
+    }
+
+    // Update Room Objects
+    const st = roomsState[currentRoomIdx];
+    const objs = st.objects;
+
+    for (let i = 0; i < objs.length; i++) {
+      const o = objs[i];
+
+      if (o.state === 'intact') {
+        if (o.wobbleAmp > 0) {
+          o.wobbleAmp = Math.max(0, o.wobbleAmp - dt * 0.25);
+          o.angle = Math.sin(totalElapsed * 15 + o.uid) * o.wobbleAmp;
+        } else {
+          o.angle = 0;
+        }
+      } else if (o.state === 'tower_fall') {
+        o.fallDelay -= dt;
+        if (o.fallDelay <= 0) {
+          o.state = 'flying';
+          const step = bumpChain();
+          registerBrokenObject(o, step);
+          if (o.type === 'lib_book_tower') SFX.bookFlutter();
+          else SFX.plateClink(o.plateIndex);
+        }
+      } else if (o.state === 'flying') {
+        o.vy += 1180 * dt;
+        o.x += o.vx * dt;
+        o.y += o.vy * dt;
+        o.angle += o.vAngle * dt;
+        o.x = Math.max(120, Math.min(1135, o.x));
+
+        for (let j = 0; j < objs.length; j++) {
+          const other = objs[j];
+          if (other === o || other.state !== 'intact' || other.isPlate || other.wallItem || other.heavy) continue;
+          if (Math.abs(other.aisleY - o.aisleY) < 32 && Math.abs(other.x - o.x) < 40 && o.y > other.aisleY - other.h) {
+            tipObject(other, o.vx >= 0 ? 1 : -1, true);
+          }
+        }
+
+        if (o.y >= o.aisleY - 3) {
+          o.y = o.aisleY - 3;
+          if (o.bounces < 1 && Math.abs(o.vy) > 140) {
+            o.bounces++;
+            o.vy = -o.vy * 0.34;
+            o.vx *= 0.62;
+            if (o.type === 'lib_book_tower') SFX.bookFlutter();
+            else SFX.plateClink(o.plateIndex + 2);
+          } else {
+            o.state = 'fallen';
+            o.vx = 0;
+            o.vy = 0;
+            o.angle = (Math.random() < 0.5 ? -1 : 1) * (0.08 + Math.random() * 0.16);
+          }
+        }
+      } else if (o.state === 'falling') {
+        const dir = o.vAngle >= 0 ? 1 : -1;
+        o.vAngle += dir * (5.2 + Math.abs(Math.sin(o.angle)) * 14.0) * dt;
+        o.angle += o.vAngle * dt;
+
+        if (Math.abs(o.angle) > 0.28) {
+          const reach = Math.abs(Math.sin(o.angle)) * o.h;
+          for (let j = 0; j < objs.length; j++) {
+            const other = objs[j];
+            if (other === o || other.state !== 'intact' || other.wallItem) continue;
+            if (Math.abs(other.aisleY - o.aisleY) > 28) continue;
+            const dx = other.x - o.x;
+            if (dir * dx > 8 && Math.abs(dx) <= reach + other.w * 0.48) {
+              if (other.isPlate) {
+                if (other.plateIndex <= 2) pullOutPlate(other, dir);
+              } else {
+                tipObject(other, dir, true);
+              }
+            }
+          }
+        }
+
+        if (Math.abs(o.angle) >= 1.48) {
+          o.angle = dir * 1.48;
+          o.state = 'fallen';
+          if (o.heavy) {
+            screenShake = Math.max(screenShake, 11);
+            SFX.heavyThud();
+            emitNoise(o.x + dir * 60, o.aisleY, 540, 2);
+            for (let j = 0; j < objs.length; j++) {
+              const wObj = objs[j];
+              if (wObj.wallItem && wObj.state === 'intact' && Math.abs(wObj.x - (o.x + dir * 50)) < 155) {
+                tipObject(wObj, dir, true);
+              }
+            }
+          }
+        }
+      } else if (o.state === 'fallen') {
+        const baseRest = o.wallItem ? (o.angle >= 0 ? 0.42 : -0.42) : (o.isPlate ? 0 : (o.angle >= 0 ? 1.47 : -1.47));
+        const rockAmp = o.isPlate ? 0.065 : (o.wallItem ? 0.05 : 0.038);
+        o.angle = baseRest + Math.sin(totalElapsed * o.wobbleFreq + o.wobblePhase) * rockAmp;
+      }
+    }
+
+    updateGuards(dt, curPhase, objs);
+    updateParticlesAndRewards(dt);
+  }
+
+  function updateGuards(dt, timePhase, objs) {
+    const cfg = ROOM_CONFIGS[currentRoomIdx];
+    const phaseSpeedMult = timePhase === 0 ? 1.0 : (timePhase === 1 ? 1.18 : 1.34);
+    const baseSpd = cfg.guardSpeed * phaseSpeedMult;
+
+    guards.forEach(g => {
+      g.slipImmunity = Math.max(0, g.slipImmunity - dt);
+
+      if (g.state === 'dizzy') {
+        g.stateTimer -= dt;
+        if (g.stateTimer <= 0) {
+          g.state = 'patrol';
+          g.slipAngle = 0;
+          g.slipJump = 0;
+          g.slipImmunity = 1.35;
+        }
+        return;
+      }
+
+      if (g.state === 'slipping') {
+        g.stateTimer -= dt;
+        g.x += g.slipVx * dt;
+        g.x = Math.max(140, Math.min(1105, g.x));
+        const prog = 1 - Math.max(0, g.stateTimer / 0.56);
+        g.slipJump = -Math.sin(prog * Math.PI) * 34;
+        g.slipAngle = (g.slipVx >= 0 ? -1 : 1) * (0.4 + prog * 0.95);
+
+        const slideDir = g.slipVx >= 0 ? 1 : -1;
+        for (let i = 0; i < objs.length; i++) {
+          const o = objs[i];
+          if (o.state !== 'intact' || o.wallItem) continue;
+          if (Math.abs(o.aisleY - g.y) < 46 && Math.abs(o.x - g.x) < o.w * 0.55 + 44) {
+            if (o.isPlate) {
+              if (o.plateIndex === 0) pullOutPlate(o, slideDir);
+            } else {
+              tipObject(o, slideDir, true);
+              screenShake = Math.max(screenShake, 12);
+            }
+          }
+        }
+
+        if (g.stateTimer <= 0) {
+          g.state = 'dizzy';
+          g.stateTimer = 3.2;
+          g.slipJump = 0;
+          SFX.heavyThud();
+        }
+        return;
+      }
+
+      if (g.state === 'alert') {
+        g.stateTimer -= dt;
+        g.slipJump = -Math.sin(Math.max(0, g.stateTimer / 0.24) * Math.PI) * 14;
+        if (g.stateTimer <= 0) {
+          g.slipJump = 0;
+          g.state = 'run_noise';
+        }
+        return;
+      }
+
+      const distToKid = Math.hypot(kid.x - g.x, kid.y - g.y);
+      const spotRange = timePhase === 2 ? 245 : 205;
+      if (g.state === 'patrol' && kid.x > 148 && kid.invincible <= 0 && distToKid < spotRange) {
+        g.state = 'chase';
+        SFX.guardAlert();
+      }
+
+      if (g.state === 'patrol') {
+        if (g.pauseTimer > 0) {
+          g.pauseTimer -= dt;
+          g.lookDir = Math.sin(g.pauseTimer * 5) >= 0 ? 1 : -1;
+        } else {
+          if (Math.abs(g.y - g.homeY) > 3) {
+            g.y += Math.sign(g.homeY - g.y) * Math.min(Math.abs(g.homeY - g.y), baseSpd * dt);
+          }
+          g.x += g.dir * baseSpd * dt;
+          g.lookDir = g.dir;
+          g.walkCycle += dt * (baseSpd * 0.055);
+          if (g.x <= g.minX) {
+            g.x = g.minX;
+            g.dir = 1;
+            g.pauseTimer = 0.85;
+          } else if (g.x >= g.maxX) {
+            g.x = g.maxX;
+            g.dir = -1;
+            g.pauseTimer = 0.85;
+          }
+          g.stateTimer -= dt;
+          if (g.stateTimer <= 0) {
+            g.pauseTimer = 0.7;
+            g.stateTimer = 3.2 + Math.random() * 2.5;
+          }
+        }
+      } else if (g.state === 'run_noise' || g.state === 'chase') {
+        const tx = g.state === 'chase' ? kid.x : g.noiseX;
+        const ty = g.state === 'chase' ? kid.y : g.noiseY;
+        const runSpd = baseSpd * (g.state === 'run_noise' ? 2.15 : 1.5);
+
+        const dy = ty - g.y;
+        if (Math.abs(dy) > 3) {
+          g.y += Math.sign(dy) * Math.min(Math.abs(dy), runSpd * 1.25 * dt);
+        }
+        const dx = tx - g.x;
+        if (Math.abs(dx) > 4) {
+          g.dir = dx > 0 ? 1 : -1;
+          g.lookDir = g.dir;
+          g.x += g.dir * Math.min(Math.abs(dx), runSpd * dt);
+        }
+        g.walkCycle += dt * (runSpd * 0.06);
+
+        if (g.slipImmunity <= 0) {
+          for (let i = 0; i < objs.length; i++) {
+            const o = objs[i];
+            if (o.state !== 'fallen' || o.wallItem) continue;
+            const hitX = o.isPlate ? 38 : 34;
+            if (Math.abs(o.aisleY - g.y) < 34 && Math.abs(o.x - g.x) < hitX) {
+              g.state = 'slipping';
+              g.stateTimer = 0.56;
+              g.slipVx = g.dir * 475;
+              SFX.guardSlip();
+              bumpChain();
+              for (let k = 0; k < 8; k++) {
+                particles.push({
+                  kind: 'star',
+                  x: g.x,
+                  y: g.y - 10,
+                  vx: -g.dir * (50 + Math.random() * 110),
+                  vy: -60 - Math.random() * 90,
+                  size: 8 + Math.random() * 5,
+                  color: '#fff176',
+                  life: 0.5,
+                  maxLife: 0.5
+                });
+              }
+              return;
+            }
+          }
+        }
+
+        if (g.state === 'run_noise' && Math.hypot(tx - g.x, ty - g.y) < 22) {
+          if (kid.x > 148 && Math.hypot(kid.x - g.x, kid.y - g.y) < 220) {
+            g.state = 'chase';
+          } else {
+            g.state = 'patrol';
+            g.pauseTimer = 1.0;
+          }
+        }
+        if (g.state === 'chase' && (kid.x <= 140 || Math.hypot(kid.x - g.x, kid.y - g.y) > 350)) {
+          g.state = 'patrol';
+        }
+      }
+
+      // Gentle Catch Check: returns Kid to entrance mat without resetting room chaos
+      const canCatch = (g.state === 'patrol' || g.state === 'chase' || g.state === 'run_noise') &&
+                       kid.invincible <= 0 && kid.x > 146 && kid.x < 1125;
+      if (canCatch && Math.hypot(kid.x - g.x, kid.y - g.y) < 46) {
+        SFX.caught();
+        for (let k = 0; k < 14; k++) {
+          const a = (k / 14) * Math.PI * 2;
+          particles.push({
+            kind: 'puff',
+            x: kid.x,
+            y: kid.y - 36,
+            vx: Math.cos(a) * 125,
+            vy: Math.sin(a) * 105,
+            size: 16,
+            color: '#ffffff',
+            life: 0.55,
+            maxLife: 0.55
+          });
+        }
+        kid.x = 96;
+        kid.y = LOWER_Y;
+        kid.targetX = 96;
+        kid.targetY = LOWER_Y;
+        kid.headingToDoor = false;
+        kid.invincible = 2.1;
+        kid.tension = 0;
+        activeDrag = null;
+        guards.forEach(gg => {
+          if (gg.state !== 'dizzy' && gg.state !== 'slipping') {
+            gg.state = 'patrol';
+            gg.pauseTimer = 1.1;
+          }
+        });
+      }
+    });
+  }
+
+  function updateParticlesAndRewards(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind !== 'chain_badge') pt.vy += 220 * dt;
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+
+    for (let i = noiseRings.length - 1; i >= 0; i--) {
+      const nr = noiseRings[i];
+      nr.r += 540 * dt;
+      nr.alpha -= dt * 1.4;
+      if (nr.alpha <= 0 || nr.r >= nr.maxR) noiseRings.splice(i, 1);
+    }
+
+    for (let i = flyingRewards.length - 1; i >= 0; i--) {
+      const fr = flyingRewards[i];
+      fr.t += dt;
+      if (fr.t < 0) continue;
+      const p = Math.min(1, fr.t / fr.dur);
+      const ease = 1 - Math.pow(1 - p, 3);
+      fr.x = fr.startX + (fr.targetX - fr.startX) * ease;
+      fr.y = fr.startY + (fr.targetY - fr.startY) * ease - Math.sin(p * Math.PI) * 95;
+      if (p >= 1) {
+        if (fr.kind === 'star') {
+          totalChainStars++;
+          ribbonStarPulse = 1.0;
+        } else {
+          ribbonItemPulse = 1.0;
+        }
+        flyingRewards.splice(i, 1);
+      }
+    }
+  }
+
+  // =========================================================
+  // Vector Drawing Helpers (100% Pure Graphics, Zero Text!)
+  // =========================================================
+  function drawRoundRect(x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawStarShape(cx, cy, spikes, outerR, innerR, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const rad = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const px = cx + Math.cos(a) * rad;
+      const py = cy + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawSweatDrop(cx, cy, size, alpha = 1) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(cx, cy);
+    ctx.fillStyle = '#4fc3f7';
+    ctx.beginPath();
+    ctx.moveTo(0, -size * 1.35);
+    ctx.quadraticCurveTo(size, -size * 0.15, size * 0.85, size * 0.45);
+    ctx.arc(0, size * 0.45, size * 0.85, 0, Math.PI);
+    ctx.quadraticCurveTo(-size, -size * 0.15, 0, -size * 1.35);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.beginPath();
+    ctx.arc(-size * 0.25, size * 0.35, size * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawRoomBackground(roomIdx, timePhase) {
+    const cfg = ROOM_CONFIGS[roomIdx];
+    const padX = 400;
+    const padY = 300;
+
+    const wGrad = ctx.createLinearGradient(0, -padY, 0, 290);
+    wGrad.addColorStop(0, cfg.wallTop);
+    wGrad.addColorStop(1, cfg.wallBottom);
+    ctx.fillStyle = wGrad;
+    ctx.fillRect(-padX, -padY, VW + padX * 2, 290 + padY);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for (let x = -320; x < VW + 320; x += 64) {
+      ctx.fillRect(x, -padY, 24, 260 + padY);
+    }
+
+    ctx.fillStyle = cfg.wainscot;
+    ctx.fillRect(-padX, 256, VW + padX * 2, 36);
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.fillRect(-padX, 288, VW + padX * 2, 5);
+
+    // 3 Grand Arched Windows placed cleanly below the top ribbon
+    const winXs = [275, 655, 915];
+    winXs.forEach(wx => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(wx, 160, 46, Math.PI, 0);
+      ctx.lineTo(wx + 46, 246);
+      ctx.lineTo(wx - 46, 246);
+      ctx.closePath();
+      ctx.clip();
+
+      const skyGrad = ctx.createLinearGradient(wx, 110, wx, 246);
+      if (timePhase === 0) {
+        skyGrad.addColorStop(0, '#6ec6ff');
+        skyGrad.addColorStop(1, '#c8f0ff');
+      } else if (timePhase === 1) {
+        skyGrad.addColorStop(0, '#ff7e5f');
+        skyGrad.addColorStop(1, '#feb47b');
+      } else {
+        skyGrad.addColorStop(0, '#141e30');
+        skyGrad.addColorStop(1, '#243b55');
+      }
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(wx - 55, 105, 110, 150);
+
+      if (timePhase === 0) {
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(wx + 17, 146, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.beginPath();
+        ctx.arc(wx - 15, 188, 15, 0, Math.PI * 2);
+        ctx.arc(wx - 2, 191, 11, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (timePhase === 1) {
+        ctx.fillStyle = '#ffe082';
+        ctx.beginPath();
+        ctx.arc(wx, 212, 19, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(wx + 14, 150, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#1b2c44';
+        ctx.beginPath();
+        ctx.arc(wx + 20, 146, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        drawStarShape(wx - 19, 154, 4, 4, 1.5);
+        ctx.fill();
+        drawStarShape(wx - 8, 182, 4, 3.5, 1.3);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = cfg.wainscot;
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.arc(wx, 160, 46, Math.PI, 0);
+      ctx.lineTo(wx + 46, 246);
+      ctx.lineTo(wx - 46, 246);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(wx, 114);
+      ctx.lineTo(wx, 246);
+      ctx.moveTo(wx - 46, 182);
+      ctx.lineTo(wx + 46, 182);
+      ctx.stroke();
+    });
+
+    // Floor base & tile pattern
+    ctx.fillStyle = cfg.floorA;
+    ctx.fillRect(-padX, 292, VW + padX * 2, VH - 292 + padY);
+
+    ctx.fillStyle = cfg.floorB;
+    for (let row = 0; row < 9; row++) {
+      const fy = 292 + row * 72;
+      for (let col = -5; col < 22; col++) {
+        if ((row + col) % 2 === 0) {
+          ctx.fillRect(col * 80, fy, 80, 72);
+        }
+      }
+    }
+
+    if (timePhase === 1) {
+      ctx.fillStyle = 'rgba(255, 150, 70, 0.09)';
+      ctx.fillRect(-padX, 292, VW + padX * 2, VH - 292 + padY);
+    } else if (timePhase === 2) {
+      ctx.fillStyle = 'rgba(20, 30, 68, 0.16)';
+      ctx.fillRect(-padX, -padY, VW + padX * 2, VH + padY * 2);
+    }
+
+    // Upper & Lower Plush Carpet Runners
+    [UPPER_Y, LOWER_Y].forEach(cy => {
+      ctx.fillStyle = 'rgba(0,0,0,0.16)';
+      drawRoundRect(130, cy - 30, 1010, 64, 10);
+      ctx.fill();
+      ctx.fillStyle = cfg.carpet;
+      drawRoundRect(130, cy - 33, 1010, 62, 10);
+      ctx.fill();
+      ctx.strokeStyle = cfg.carpetTrim;
+      ctx.lineWidth = 3;
+      drawRoundRect(138, cy - 26, 994, 48, 6);
+      ctx.stroke();
+    });
+
+    // Safe Entrance Welcome Mat
+    ctx.fillStyle = '#5c9ded';
+    drawRoundRect(42, LOWER_Y - 40, 102, 76, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#cbe4ff';
+    ctx.lineWidth = 3.5;
+    drawRoundRect(49, LOWER_Y - 33, 88, 62, 9);
+    ctx.stroke();
+
+    drawExitDoor();
+  }
+
+  function drawExitDoor() {
+    const st = roomsState[currentRoomIdx];
+    const broken = st ? st.brokenCount : 0;
+    const pulse = 0.5 + 0.5 * Math.sin(totalElapsed * (doorReady ? 7.5 : 3.5));
+
+    // Dramatic Floor Chevron Carpet Light Guiding the Kid to the Green Exit Door when Ready!
+    if (doorReady) {
+      for (let c = 0; c < 4; c++) {
+        const phase = ((totalElapsed * 2.6) + (3 - c) * 0.25) % 1;
+        const alpha = 0.22 + Math.sin(phase * Math.PI) * 0.55;
+        const cx = 1005 + c * 36;
+        const cy = 548;
+        ctx.fillStyle = `rgba(0, 230, 118, ${alpha})`;
+        ctx.beginPath();
+        ctx.moveTo(cx - 14, cy - 26);
+        ctx.lineTo(cx + 6, cy - 26);
+        ctx.lineTo(cx + 24, cy);
+        ctx.lineTo(cx + 6, cy + 26);
+        ctx.lineTo(cx - 14, cy + 26);
+        ctx.lineTo(cx + 4, cy);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    const glowR = doorReady ? 195 : 115;
+    const glow = ctx.createRadialGradient(1190, 545, 16, 1190, 545, glowR);
+    glow.addColorStop(0, `rgba(0, 230, 118, ${doorReady ? (0.55 + pulse * 0.3) : 0.22})`);
+    glow.addColorStop(1, 'rgba(0, 230, 118, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(1190, 545, glowR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Doorframe
+    ctx.fillStyle = doorReady ? '#ffd54f' : '#4a3222';
+    drawRoundRect(1144, 370, 114, 312, 18);
+    ctx.fill();
+    if (doorReady) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+
+    // Bright Green Exit Portal
+    const doorGrad = ctx.createLinearGradient(1156, 382, 1246, 670);
+    doorGrad.addColorStop(0, doorReady ? '#e0ffe8' : '#a5d6a7');
+    doorGrad.addColorStop(0.45, doorReady ? '#00e676' : '#43a047');
+    doorGrad.addColorStop(1, doorReady ? '#00c853' : '#2e7d32');
+    ctx.fillStyle = doorGrad;
+    drawRoundRect(1156, 382, 92, 288, 12);
+    ctx.fill();
+
+    // Preview Silhouette Badge of Next Room inside Exit Doorway!
+    const nextIdx = (currentRoomIdx + 1) % 3;
+    ctx.save();
+    ctx.translate(1202, 438);
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, Math.PI * 2);
+    ctx.fill();
+    drawMiniRoomBadgeIcon(nextIdx, 0, 0, 0.95);
+    ctx.restore();
+
+    // Pictorial Exit Sign + 5 Chaos Progress Dots above Doorway!
+    ctx.fillStyle = doorReady ? '#00c853' : '#1b7a43';
+    drawRoundRect(1136, 304, 126, 56, 14);
+    ctx.fill();
+    ctx.strokeStyle = doorReady ? '#fff59d' : '#ffffff';
+    ctx.lineWidth = doorReady ? 4 : 2.5;
+    ctx.stroke();
+
+    // Running person + Arrow in sign
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(1164, 320, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(1163, 327);
+    ctx.lineTo(1159, 338);
+    ctx.lineTo(1151, 345);
+    ctx.moveTo(1160, 337);
+    ctx.lineTo(1170, 345);
+    ctx.moveTo(1155, 330);
+    ctx.lineTo(1171, 328);
+    ctx.stroke();
+
+    const arrowShift = Math.sin(totalElapsed * (doorReady ? 9 : 5)) * (doorReady ? 8 : 4);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(1188 + arrowShift, 323);
+    ctx.lineTo(1212 + arrowShift, 323);
+    ctx.lineTo(1212 + arrowShift, 314);
+    ctx.lineTo(1232 + arrowShift, 328);
+    ctx.lineTo(1212 + arrowShift, 342);
+    ctx.lineTo(1212 + arrowShift, 333);
+    ctx.lineTo(1188 + arrowShift, 333);
+    ctx.closePath();
+    ctx.fill();
+
+    // 5 Little Star Dots on Bottom of Exit Sign showing how close Door is to Sparkling Open!
+    for (let d = 0; d < DOOR_READY_NEED; d++) {
+      const lit = broken > d;
+      ctx.fillStyle = lit ? '#ffd740' : 'rgba(255,255,255,0.28)';
+      ctx.beginPath();
+      ctx.arc(1162 + d * 18, 351, lit ? 4.5 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Extra Large Bouncing White-Gold Arrow inside Doorway
+    const bigScale = doorReady ? (1.12 + pulse * 0.14) : 0.92;
+    ctx.save();
+    ctx.translate(1202 + arrowShift, 548);
+    ctx.scale(bigScale, bigScale);
+    ctx.fillStyle = doorReady ? '#fffde7' : 'rgba(255,255,255,0.82)';
+    ctx.beginPath();
+    ctx.moveTo(-28, -16);
+    ctx.lineTo(4, -16);
+    ctx.lineTo(4, -34);
+    ctx.lineTo(34, 0);
+    ctx.lineTo(4, 34);
+    ctx.lineTo(4, 16);
+    ctx.lineTo(-28, 16);
+    ctx.closePath();
+    ctx.fill();
+    if (doorReady) {
+      ctx.strokeStyle = '#ffd600';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Pictorial Guide Ribbon from Enlarged Kid toward Glowing Exit Door!
+  function drawKidDoorGuide() {
+    if (!doorReady && !kid.headingToDoor) return;
+    const startX = kid.x + 48;
+    const startY = kid.y - 44;
+    const endX = 1152;
+    const endY = 548;
+    if (endX - startX < 70) return;
+
+    // Animated marching arrow chevrons pointing from Kid straight to the Green Exit Door!
+    const dist = Math.hypot(endX - startX, endY - startY);
+    const angle = Math.atan2(endY - startY, endX - startX);
+    const step = 62;
+    const offset = (totalElapsed * 120) % step;
+
+    ctx.save();
+    for (let d = offset; d < dist - 30; d += step) {
+      const px = startX + Math.cos(angle) * d;
+      const py = startY + Math.sin(angle) * d;
+      const fade = Math.sin((d / dist) * Math.PI);
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(angle);
+      ctx.fillStyle = `rgba(105, 240, 174, ${0.35 + fade * 0.5})`;
+      ctx.beginPath();
+      ctx.moveTo(-10, -11);
+      ctx.lineTo(4, -11);
+      ctx.lineTo(15, 0);
+      ctx.lineTo(4, 11);
+      ctx.lineTo(-10, 11);
+      ctx.lineTo(1, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawTowerStand(stand) {
+    const x = stand.x;
+    const y = stand.aisleY;
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 4, 46, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (stand.standKind === 'pedestal') {
+      ctx.fillStyle = '#c9a24d';
+      drawRoundRect(x - 38, y - 28, 76, 28, 5);
+      ctx.fill();
+      ctx.fillStyle = '#f5efe6';
+      drawRoundRect(x - 44, y - 32, 88, 9, 4);
+      ctx.fill();
+    } else if (stand.standKind === 'stool') {
+      ctx.fillStyle = '#5c3419';
+      drawRoundRect(x - 44, y - 30, 88, 12, 5);
+      ctx.fill();
+      ctx.fillRect(x - 32, y - 18, 9, 18);
+      ctx.fillRect(x + 23, y - 18, 9, 18);
+    } else if (stand.standKind === 'trolley') {
+      ctx.fillStyle = '#6b3e23';
+      drawRoundRect(x - 42, y - 28, 84, 10, 4);
+      ctx.fill();
+      ctx.fillRect(x - 34, y - 20, 7, 18);
+      ctx.fillRect(x + 27, y - 20, 7, 18);
+      ctx.fillStyle = '#333';
+      ctx.beginPath();
+      ctx.arc(x - 30, y, 5, 0, Math.PI * 2);
+      ctx.arc(x + 30, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#b52b46';
+      drawRoundRect(x - 38, y - 26, 76, 26, 4);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      drawRoundRect(x - 45, y - 32, 90, 14, 5);
+      ctx.fill();
+    }
+  }
+
+  function drawPersistentClutter(clutter) {
+    for (let i = 0; i < clutter.length; i++) {
+      const c = clutter[i];
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.angle);
+      if (c.kind === 'book') {
+        ctx.fillStyle = c.color;
+        drawRoundRect(-c.size * 0.65, -c.size * 0.42, c.size * 1.3, c.size * 0.84, 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff9e6';
+        ctx.fillRect(-c.size * 0.48, -c.size * 0.25, c.size * 0.95, c.size * 0.24);
+      } else if (c.kind === 'petal') {
+        ctx.fillStyle = c.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, c.size * 0.55, c.size * 0.3, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#52b788';
+        ctx.beginPath();
+        ctx.ellipse(4, 2, c.size * 0.35, c.size * 0.18, 0.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (c.kind === 'cream') {
+        ctx.fillStyle = '#fff0f5';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, c.size * 0.9, c.size * 0.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff5277';
+        ctx.beginPath();
+        ctx.arc(2, -1, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (c.kind === 'shard') {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(-c.size * 0.6, 0);
+        ctx.lineTo(0, -c.size * 0.45);
+        ctx.lineTo(c.size * 0.6, c.size * 0.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = c.color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = c.color;
+        drawRoundRect(-c.size * 0.5, -c.size * 0.3, c.size, c.size * 0.6, 3);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // Detailed Vector Illustrations for All 21 Collectible Object Types
+  // =========================================================
+  function drawObjectIllustration(type, w, h, isBottomPlate = false, variant = 0) {
+    switch (type) {
+      case 'museum_plate':
+      case 'lib_plate':
+      case 'rest_plate': {
+        const rimCol = type === 'museum_plate' ? '#2c6ed5' : (type === 'lib_plate' ? '#e06d9f' : '#e6b422');
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(0, -5, w * 0.5, 6.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = rimCol;
+        ctx.lineWidth = isBottomPlate ? 3.5 : 2.5;
+        ctx.stroke();
+        ctx.fillStyle = rimCol;
+        ctx.fillRect(-w * 0.3, -2, w * 0.6, 2.5);
+        if (type === 'lib_plate' && variant % 2 === 1) {
+          ctx.fillStyle = '#fff5f8';
+          drawRoundRect(-10, -15, 20, 10, 3);
+          ctx.fill();
+          ctx.strokeStyle = rimCol;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'lib_book_tower': {
+        // Thick colorful hardcover book slice in a towering book stack!
+        const palette = ['#d94e4e', '#2b7bba', '#2a9d8f', '#e09f3e', '#8e44ad'];
+        const col = palette[variant % palette.length];
+        const shift = ((variant % 3) - 1) * 3;
+        ctx.fillStyle = col;
+        drawRoundRect(-w * 0.48 + shift, -13, w * 0.96, 13, 3.5);
+        ctx.fill();
+        // Cream pages edge & gold spine bands
+        ctx.fillStyle = '#fff9eb';
+        drawRoundRect(-w * 0.42 + shift, -10, w * 0.68, 7, 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.fillRect(w * 0.3 + shift, -12, 4, 11);
+        ctx.fillRect(w * 0.38 + shift, -12, 3, 11);
+        break;
+      }
+
+      case 'rest_teacup_mound':
+      case 'lib_teacup_mound': {
+        const isTowerSlice = h < 35;
+        const cupCol = type === 'rest_teacup_mound' ? '#ff85a1' : '#6ec6ff';
+        if (isTowerSlice) {
+          // Single stacked teacup + saucer slice inside 10-cup tower!
+          const tilt = ((variant % 3) - 1) * 0.06;
+          ctx.save();
+          ctx.rotate(tilt);
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.ellipse(0, -2, w * 0.44, 4.5, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = cupCol;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          // Cup body
+          ctx.fillStyle = '#fffafa';
+          drawRoundRect(-14, -15, 28, 13, 5);
+          ctx.fill();
+          ctx.strokeStyle = cupCol;
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+          // Cup handle
+          ctx.beginPath();
+          ctx.arc(15, -9, 4.5, -Math.PI * 0.5, Math.PI * 0.5);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          // Precarious Pyramid Mountain of Teacups on a Tea Table!
+          ctx.fillStyle = type === 'rest_teacup_mound' ? '#ffffff' : '#7a4b2c';
+          drawRoundRect(-24, -40, 48, 40, 5);
+          ctx.fill();
+          ctx.fillStyle = '#ffd166';
+          drawRoundRect(-28, -44, 56, 7, 3);
+          ctx.fill();
+          const rows = [3, 2, 1];
+          let cy = -45;
+          rows.forEach((cnt, rIdx) => {
+            for (let i = 0; i < cnt; i++) {
+              const cx = (i - (cnt - 1) * 0.5) * 18;
+              ctx.fillStyle = '#ffffff';
+              drawRoundRect(cx - 8, cy - 15, 16, 13, 4);
+              ctx.fill();
+              ctx.strokeStyle = (i + rIdx) % 2 === 0 ? cupCol : '#ffd166';
+              ctx.lineWidth = 2.2;
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(cx + 9, cy - 9, 3.5, -Math.PI * 0.5, Math.PI * 0.5);
+              ctx.stroke();
+            }
+            cy -= 16;
+          });
+        }
+        break;
+      }
+
+      case 'museum_flower_vase':
+      case 'rest_flower_vase': {
+        if (h < 85) {
+          // Wall floral wreath / sconce
+          ctx.fillStyle = '#e6b422';
+          ctx.beginPath();
+          ctx.arc(0, 0, 28, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#fff5f8';
+          ctx.beginPath();
+          ctx.arc(0, 0, 20, 0, Math.PI * 2);
+          ctx.fill();
+          const fCols = ['#ff595e', '#ffca3a', '#ff85a1'];
+          for (let f = 0; f < 5; f++) {
+            const a = (f / 5) * Math.PI * 2;
+            ctx.fillStyle = fCols[f % 3];
+            ctx.beginPath();
+            ctx.arc(Math.cos(a) * 11, Math.sin(a) * 11, 6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          // Pedestal + Tall Porcelain Flower Vase bursting with lush blossoms!
+          ctx.fillStyle = type === 'museum_flower_vase' ? '#dfd9ce' : '#ffffff';
+          drawRoundRect(-20, -44, 40, 44, 4);
+          ctx.fill();
+          // Lush green stems & leaves
+          ctx.strokeStyle = '#38b000';
+          ctx.lineWidth = 3.5;
+          [-14, -5, 4, 13].forEach(fx => {
+            ctx.beginPath();
+            ctx.moveTo(0, -76);
+            ctx.lineTo(fx, -104);
+            ctx.stroke();
+          });
+          // Porcelain Vase
+          ctx.fillStyle = type === 'museum_flower_vase' ? '#4ea8de' : '#ffccd5';
+          ctx.beginPath();
+          ctx.ellipse(0, -64, 17, 21, 0, 0, Math.PI * 2);
+          ctx.fill();
+          drawRoundRect(-9, -88, 18, 10, 3);
+          ctx.fill();
+          // Bright Bouquet Blooms
+          const blooms = [
+            { x: -14, y: -102, c: '#ff595e', r: 8.5 },
+            { x: 0,   y: -110, c: '#ffca3a', r: 9.5 },
+            { x: 14,  y: -101, c: '#ff85a1', r: 8.5 },
+            { x: -6,  y: -95,  c: '#c77dff', r: 7.5 },
+            { x: 7,   y: -94,  c: '#ff9f1c', r: 7.5 }
+          ];
+          blooms.forEach(b => {
+            ctx.fillStyle = b.c;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#fff3b0';
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+          });
+        }
+        break;
+      }
+
+      case 'museum_big_painting': {
+        if (h < 95) {
+          // Wide Grand Masterpiece Wall Painting!
+          ctx.fillStyle = '#d4a237';
+          drawRoundRect(-46, -39, 92, 78, 7);
+          ctx.fill();
+          ctx.fillStyle = '#264653';
+          ctx.fillRect(-37, -30, 74, 60);
+          // Sun & Golden Mountain Landscape
+          ctx.fillStyle = '#ffd166';
+          ctx.beginPath();
+          ctx.arc(-14, -10, 12, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#2a9d8f';
+          ctx.beginPath();
+          ctx.moveTo(-37, 30);
+          ctx.lineTo(-8, -4);
+          ctx.lineTo(18, 30);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#e76f51';
+          ctx.beginPath();
+          ctx.moveTo(-4, 30);
+          ctx.lineTo(20, 2);
+          ctx.lineTo(37, 30);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          // Giant Standing Gallery Easel with Oversized Framed Masterpiece!
+          ctx.strokeStyle = '#7f4f24';
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.moveTo(-24, 0);
+          ctx.lineTo(-5, -130);
+          ctx.lineTo(5, -130);
+          ctx.lineTo(24, 0);
+          ctx.moveTo(0, -124);
+          ctx.lineTo(0, 0);
+          ctx.stroke();
+          // Ornate Gold Frame
+          ctx.fillStyle = '#e09f3e';
+          drawRoundRect(-38, -118, 76, 84, 7);
+          ctx.fill();
+          ctx.strokeStyle = '#fff3b0';
+          ctx.lineWidth = 2.5;
+          drawRoundRect(-33, -113, 66, 74, 4);
+          ctx.stroke();
+          // Colorful Canvas Art
+          ctx.fillStyle = '#3a86ff';
+          ctx.fillRect(-30, -110, 60, 68);
+          ctx.fillStyle = '#ffbe0b';
+          ctx.beginPath();
+          ctx.arc(10, -88, 13, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#fb5607';
+          ctx.beginPath();
+          ctx.moveTo(-30, -42);
+          ctx.lineTo(-8, -78);
+          ctx.lineTo(18, -42);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#8338ec';
+          ctx.beginPath();
+          ctx.moveTo(-4, -42);
+          ctx.lineTo(16, -70);
+          ctx.lineTo(30, -42);
+          ctx.closePath();
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'museum_crown_case': {
+        if (h < 85) {
+          // Wall Gem Medallion Case
+          ctx.fillStyle = '#c9a24d';
+          drawRoundRect(-30, -34, 60, 68, 8);
+          ctx.fill();
+          ctx.fillStyle = '#1d3557';
+          drawRoundRect(-23, -27, 46, 54, 5);
+          ctx.fill();
+          ctx.fillStyle = '#ffd60a';
+          drawStarShape(0, 0, 6, 15, 7);
+          ctx.fill();
+        } else {
+          // Velvet Pillar + Glass Dome Display Case with Sparkling Gold Crown!
+          ctx.fillStyle = '#d8d2c5';
+          drawRoundRect(-22, -52, 44, 52, 4);
+          ctx.fill();
+          ctx.fillStyle = '#9b2226';
+          drawRoundRect(-24, -58, 48, 8, 3);
+          ctx.fill();
+          // Golden Crown inside
+          ctx.fillStyle = '#ffd60a';
+          ctx.beginPath();
+          ctx.moveTo(-15, -58);
+          ctx.lineTo(-17, -78);
+          ctx.lineTo(-7, -68);
+          ctx.lineTo(0, -82);
+          ctx.lineTo(7, -68);
+          ctx.lineTo(17, -78);
+          ctx.lineTo(15, -58);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#ff006e';
+          ctx.beginPath();
+          ctx.arc(0, -65, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+          // Translucent Glass Bell Jar
+          ctx.fillStyle = 'rgba(168, 236, 255, 0.34)';
+          ctx.strokeStyle = '#caf0f8';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(0, -82, 21, Math.PI, 0);
+          ctx.lineTo(21, -58);
+          ctx.lineTo(-21, -58);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'museum_statue': {
+        ctx.fillStyle = '#bfb9ae';
+        drawRoundRect(-28, -42, 56, 42, 4);
+        ctx.fill();
+        ctx.fillStyle = '#d9d4ca';
+        drawRoundRect(-32, -46, 64, 8, 3);
+        ctx.fill();
+        ctx.fillStyle = '#f2efe9';
+        drawRoundRect(-18, -108, 36, 62, 12);
+        ctx.fill();
+        ctx.strokeStyle = '#dcd6cb';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(-15, -102);
+        ctx.lineTo(16, -54);
+        ctx.stroke();
+        ctx.fillStyle = '#f7f5f0';
+        ctx.beginPath();
+        ctx.arc(0, -124, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.lineWidth = 9;
+        ctx.strokeStyle = '#f2efe9';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(14, -98);
+        ctx.lineTo(25, -126);
+        ctx.stroke();
+        break;
+      }
+
+      case 'museum_dino': {
+        ctx.fillStyle = '#8d867c';
+        drawRoundRect(-28, -36, 56, 36, 4);
+        ctx.fill();
+        ctx.fillStyle = '#9aa8b8';
+        drawRoundRect(-18, -98, 36, 62, 10);
+        ctx.fill();
+        ctx.fillStyle = '#cfd8e3';
+        ctx.beginPath();
+        ctx.arc(0, -114, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e55353';
+        ctx.beginPath();
+        ctx.arc(0, -130, 8, Math.PI, 0);
+        ctx.fill();
+        ctx.fillStyle = '#3b4654';
+        ctx.fillRect(-10, -116, 20, 4);
+        ctx.fillStyle = '#d9a738';
+        drawRoundRect(10, -92, 18, 28, 6);
+        ctx.fill();
+        break;
+      }
+
+      case 'museum_vase': {
+        if (h < 80) {
+          // Wall decorative relief plate
+          ctx.fillStyle = '#e8a838';
+          ctx.beginPath();
+          ctx.arc(0, 0, 28, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#fff3b0';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(0, 0, 19, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#e0dad0';
+          drawRoundRect(-20, -48, 40, 48, 3);
+          ctx.fill();
+          ctx.fillStyle = '#e8a838';
+          ctx.beginPath();
+          ctx.ellipse(0, -70, 18, 22, 0, 0, Math.PI * 2);
+          ctx.fill();
+          drawRoundRect(-9, -98, 18, 14, 3);
+          ctx.fill();
+          ctx.strokeStyle = '#b87614';
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.arc(-16, -78, 7, Math.PI * 0.5, Math.PI * 1.5);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(16, -78, 7, -Math.PI * 0.5, Math.PI * 0.5);
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'lib_shelf': {
+        ctx.fillStyle = '#6e3b1e';
+        drawRoundRect(-32, -140, 64, 140, 5);
+        ctx.fill();
+        ctx.fillStyle = '#4a2510';
+        ctx.fillRect(-26, -132, 52, 122);
+        const bookCols = ['#e63946', '#457b9d', '#f4a261', '#2a9d8f', '#e9c46a'];
+        for (let shelf = 0; shelf < 4; shelf++) {
+          const sy = -102 + shelf * 30;
+          ctx.fillStyle = '#8c4f2b';
+          ctx.fillRect(-28, sy, 56, 5);
+          for (let b = 0; b < 5; b++) {
+            ctx.fillStyle = bookCols[(shelf + b) % bookCols.length];
+            ctx.fillRect(-24 + b * 10, sy - 22 + (b % 2) * 3, 8, 22 - (b % 2) * 3);
+          }
+        }
+        break;
+      }
+
+      case 'lib_globe': {
+        if (h < 85) {
+          // Wall Antique World Map Frame
+          ctx.fillStyle = '#6b4226';
+          drawRoundRect(-34, -32, 68, 64, 6);
+          ctx.fill();
+          ctx.fillStyle = '#f4e4c1';
+          ctx.fillRect(-27, -25, 54, 50);
+          ctx.fillStyle = '#45a889';
+          ctx.beginPath();
+          ctx.arc(-10, 0, 13, 0, Math.PI * 2);
+          ctx.arc(11, 0, 13, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.fillStyle = '#6b4226';
+          drawRoundRect(-19, -40, 38, 40, 4);
+          ctx.fill();
+          ctx.strokeStyle = '#d4af37';
+          ctx.lineWidth = 4.5;
+          ctx.beginPath();
+          ctx.arc(0, -74, 25, -Math.PI * 0.6, Math.PI * 0.6);
+          ctx.stroke();
+          ctx.fillStyle = '#3a9ad9';
+          ctx.beginPath();
+          ctx.arc(0, -74, 20, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#57cc99';
+          ctx.beginPath();
+          ctx.arc(-6, -78, 9, 0, Math.PI * 2);
+          ctx.arc(8, -68, 7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'lib_lamp': {
+        if (h < 85) {
+          // Wall emerald reading sconce
+          ctx.fillStyle = '#d4af37';
+          drawRoundRect(-14, -10, 28, 28, 5);
+          ctx.fill();
+          ctx.fillStyle = '#27ae60';
+          ctx.beginPath();
+          ctx.arc(0, -14, 20, Math.PI, 0);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          const cols = ['#c0392b', '#2980b9', '#8e44ad'];
+          for (let i = 0; i < 3; i++) {
+            ctx.fillStyle = cols[i];
+            drawRoundRect(-22 + (i % 2) * 3, -16 - i * 14, 44, 13, 3);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#d4af37';
+          ctx.fillRect(-4, -76, 8, 34);
+          ctx.fillStyle = '#fff59d';
+          ctx.beginPath();
+          ctx.arc(0, -76, 13, 0, Math.PI);
+          ctx.fill();
+          ctx.fillStyle = '#27ae60';
+          ctx.beginPath();
+          ctx.arc(0, -76, 20, Math.PI, 0);
+          ctx.closePath();
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'lib_clock': {
+        if (h < 85) {
+          // Wall pendulum clock
+          ctx.fillStyle = '#7f4f24';
+          ctx.beginPath();
+          ctx.arc(0, 0, 31, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#fff8e7';
+          ctx.beginPath();
+          ctx.arc(0, 0, 23, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#3d2413';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(0, -14);
+          ctx.moveTo(0, 0);
+          ctx.lineTo(11, 5);
+          ctx.stroke();
+        } else {
+          // Tall Grandfather Pendulum Clock!
+          ctx.fillStyle = '#5c3317';
+          drawRoundRect(-26, -138, 52, 138, 7);
+          ctx.fill();
+          ctx.fillStyle = '#3d200d';
+          drawRoundRect(-18, -82, 36, 66, 4);
+          ctx.fill();
+          // Swinging golden pendulum
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(0, -78);
+          ctx.lineTo(4, -36);
+          ctx.stroke();
+          ctx.fillStyle = '#ffd166';
+          ctx.beginPath();
+          ctx.arc(4, -34, 8, 0, Math.PI * 2);
+          ctx.fill();
+          // Clock dial
+          ctx.fillStyle = '#fff8e7';
+          ctx.beginPath();
+          ctx.arc(0, -110, 19, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#d4af37';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          ctx.strokeStyle = '#2d1a0e';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(0, -110);
+          ctx.lineTo(0, -122);
+          ctx.moveTo(0, -110);
+          ctx.lineTo(9, -106);
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'rest_ice': {
+        ctx.fillStyle = '#8c2641';
+        drawRoundRect(-28, -46, 56, 46, 5);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(135, 224, 255, 0.88)';
+        ctx.beginPath();
+        ctx.ellipse(0, -76, 26, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#b8f0ff';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-10, -88);
+        ctx.quadraticCurveTo(-24, -128, -4, -132);
+        ctx.stroke();
+        ctx.fillStyle = '#e0faff';
+        ctx.beginPath();
+        ctx.moveTo(-4, -84);
+        ctx.lineTo(26, -112);
+        ctx.lineTo(20, -68);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+
+      case 'rest_glasses': {
+        ctx.fillStyle = '#ffffff';
+        drawRoundRect(-26, -42, 52, 42, 5);
+        ctx.fill();
+        const rows = [3, 2, 1];
+        let py = -44;
+        rows.forEach(cnt => {
+          for (let i = 0; i < cnt; i++) {
+            const gx = (i - (cnt - 1) * 0.5) * 16;
+            ctx.fillStyle = 'rgba(168, 235, 255, 0.9)';
+            drawRoundRect(gx - 6, py - 18, 12, 12, 3);
+            ctx.fill();
+            ctx.fillRect(gx - 1.5, py - 6, 3, 6);
+            ctx.fillRect(gx - 5, py - 2, 10, 2);
+          }
+          py -= 19;
+        });
+        break;
+      }
+
+      case 'rest_cake': {
+        ctx.fillStyle = '#d4af37';
+        drawRoundRect(-28, -38, 56, 34, 4);
+        ctx.fill();
+        ctx.fillStyle = '#fff5f7';
+        drawRoundRect(-26, -64, 52, 26, 6);
+        ctx.fill();
+        drawRoundRect(-20, -88, 40, 24, 5);
+        ctx.fill();
+        drawRoundRect(-13, -108, 26, 20, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ff4d6d';
+        [-16, 0, 16].forEach(sx => {
+          ctx.beginPath();
+          ctx.arc(sx, -64, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.beginPath();
+        ctx.arc(0, -113, 6, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'rest_fruit_stand': {
+        if (h < 85) {
+          // Wall gilded fruit still-life oval
+          ctx.fillStyle = '#e6b422';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 28, 34, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#4a1c2d';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 21, 26, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#9b5de5';
+          ctx.beginPath();
+          ctx.arc(-4, 2, 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffca3a';
+          ctx.beginPath();
+          ctx.arc(7, 4, 7, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          // Silver 2-Tier Fruit & Grape Tower Stand!
+          ctx.fillStyle = '#ffffff';
+          drawRoundRect(-24, -44, 48, 44, 5);
+          ctx.fill();
+          ctx.fillStyle = '#cfd8dc';
+          ctx.fillRect(-3, -96, 6, 52);
+          ctx.beginPath();
+          ctx.ellipse(0, -64, 24, 6, 0, 0, Math.PI * 2);
+          ctx.ellipse(0, -90, 17, 5, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // Colorful fruits & hanging grapes
+          const fruits = [
+            { x: -12, y: -70, c: '#ff595e', r: 6.5 },
+            { x: 0,   y: -71, c: '#ffca3a', r: 7 },
+            { x: 12,  y: -69, c: '#9b5de5', r: 6.5 },
+            { x: -15, y: -62, c: '#9b5de5', r: 5 },
+            { x: -6,  y: -96, c: '#8ac926', r: 6 },
+            { x: 6,   y: -96, c: '#ff9f1c', r: 6 }
+          ];
+          fruits.forEach(f => {
+            ctx.fillStyle = f.c;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+            ctx.fill();
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  function drawSceneObject(o, showDragHint) {
+    ctx.save();
+    const drawY = o.isPlate || o.wallItem ? o.y : o.aisleY;
+
+    if (!o.wallItem && (!o.isPlate || o.state === 'fallen')) {
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(o.x, o.aisleY + 3, o.heavy ? 36 : 26, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.translate(o.x, drawY);
+    ctx.rotate(o.angle);
+    drawObjectIllustration(o.type, o.w, o.h, o.isPlate && o.plateIndex === 0, o.variant);
+    ctx.restore();
+
+    if (showDragHint && o.isPlate && o.plateIndex === 0 && o.state === 'intact') {
+      const slide = Math.sin(totalElapsed * 5.2) * 8;
+      ctx.fillStyle = 'rgba(255, 245, 157, 0.94)';
+      ctx.beginPath();
+      ctx.moveTo(o.x - 60 - slide, o.y - 5);
+      ctx.lineTo(o.x - 45 - slide, o.y - 14);
+      ctx.lineTo(o.x - 45 - slide, o.y + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(o.x + 60 + slide, o.y - 5);
+      ctx.lineTo(o.x + 45 + slide, o.y - 14);
+      ctx.lineTo(o.x + 45 + slide, o.y + 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // =========================================================
+  // Enlarged Protagonist Kid (1.36x + Glowing Ring + Sweat Marks!) & Guards
+  // =========================================================
+  function drawKid() {
+    ctx.save();
+    ctx.translate(kid.x, kid.y);
+
+    // 1. Always-Visible Glowing Floor Halo Ring & Soft Aura around Protagonist!
+    const ringPulse = 0.5 + 0.5 * Math.sin(totalElapsed * 5.5);
+    const isTense = kid.tension > 0.25;
+    const haloInner = isTense
+      ? `rgba(255, 196, 0, ${0.42 + ringPulse * 0.25})`
+      : (doorReady ? `rgba(105, 240, 174, ${0.38 + ringPulse * 0.22})` : `rgba(255, 238, 88, ${0.36 + ringPulse * 0.2})`);
+
+    const aura = ctx.createRadialGradient(0, -34, 8, 0, -34, 68);
+    aura.addColorStop(0, haloInner);
+    aura.addColorStop(1, 'rgba(255, 238, 88, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -34, 68, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp luminous floor ring so the child spots the protagonist immediately!
+    ctx.strokeStyle = isTense ? '#ffab00' : (doorReady ? '#00e676' : '#ffee58');
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 38 + ringPulse * 4, 14 + ringPulse * 1.6, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 31 + ringPulse * 3, 10.5 + ringPulse * 1.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.restore();
+
+    if (kid.invincible > 0 && Math.floor(kid.invincible * 14) % 2 === 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.62;
+      drawKidBody();
+      ctx.restore();
+    } else {
+      drawKidBody();
+    }
+  }
+
+  function drawKidBody() {
+    const KSCALE = 1.36; // Noticeably larger protagonist!
+    ctx.save();
+    ctx.translate(kid.x, kid.y);
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.24)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 26, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (kid.invincible > 0) {
+      ctx.strokeStyle = 'rgba(130, 220, 255, 0.82)';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(0, -46, 52, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.scale(kid.facing * KSCALE, KSCALE);
+    const swing = Math.sin(kid.walkCycle) * 8;
+    const bounce = Math.abs(Math.cos(kid.walkCycle)) * 3;
+
+    // Shoes / Legs
+    ctx.fillStyle = '#3b4d6b';
+    drawRoundRect(-10 + swing * 0.6, -16, 8, 16, 4);
+    ctx.fill();
+    drawRoundRect(2 - swing * 0.6, -16, 8, 16, 4);
+    ctx.fill();
+
+    // Striped Bright Sweater
+    ctx.translate(0, -bounce);
+    ctx.fillStyle = '#ff595e';
+    drawRoundRect(-15, -42, 30, 28, 10);
+    ctx.fill();
+    ctx.fillStyle = '#fff9f0';
+    ctx.fillRect(-14, -34, 28, 5);
+    ctx.fillRect(-14, -24, 28, 5);
+
+    // Arms (points eagerly toward Exit Door when doorReady!)
+    const armRaise = (kid.excited > 0 || doorReady) ? -13 : 0;
+    ctx.strokeStyle = '#ff595e';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-12, -36);
+    ctx.lineTo(-21, -24 - swing * 0.4);
+    ctx.moveTo(12, -36);
+    ctx.lineTo(23, -24 + armRaise + swing * 0.4);
+    ctx.stroke();
+
+    // Face
+    ctx.fillStyle = '#ffe0bd';
+    ctx.beginPath();
+    ctx.arc(0, -54, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff9aa2';
+    ctx.beginPath();
+    ctx.arc(7, -51, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Expressive eyes & mouth (nervous "o" mouth when Guard is close!)
+    ctx.fillStyle = '#2d232e';
+    if (kid.tension > 0.35) {
+      // Wide nervous eyes!
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(5, -56, 3.8, 0, Math.PI * 2);
+      ctx.arc(-3, -56, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2d232e';
+      ctx.beginPath();
+      ctx.arc(5.5, -56, 2.0, 0, Math.PI * 2);
+      ctx.arc(-2.5, -56, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      // Wavy nervous mouth
+      ctx.strokeStyle = '#2d232e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(2, -48.5, 3.2, 2.6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(5, -56, 2.5, 0, Math.PI * 2);
+      ctx.arc(-3, -56, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#2d232e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(2, -50, 4.5, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+    }
+
+    // Yellow Cat-Ear Beanie with White Outline
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(0, -58, 15.5, Math.PI, 0);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-14, -62);
+    ctx.lineTo(-10, -77);
+    ctx.lineTo(-2, -67);
+    ctx.moveTo(14, -62);
+    ctx.lineTo(10, -77);
+    ctx.lineTo(2, -67);
+    ctx.fill();
+    ctx.restore();
+
+    // Animated Flying Sweat Drops when Guard approaches!
+    if (kid.tension > 0.12) {
+      const dropCount = kid.tension > 0.58 ? 3 : 2;
+      for (let s = 0; s < dropCount; s++) {
+        const cyc = (totalElapsed * (2.6 + kid.tension * 2.2) + s * 0.37) % 1;
+        const side = s % 2 === 0 ? -1 : 1;
+        const sx = side * (26 + cyc * 22);
+        const sy = -88 - Math.sin(cyc * Math.PI) * 14 + cyc * 24;
+        const sc = (7.5 + kid.tension * 3.5) * (1 - cyc * 0.25);
+        drawSweatDrop(sx, sy, sc, Math.min(1, kid.tension * 1.4) * (1 - cyc * 0.5));
+      }
+    }
+
+    // Floating Thought-Bubble Arrow above Kid when Exit Door is Sparkling Ready!
+    if (doorReady && kid.tension <= 0.45 && kid.x < 1080) {
+      const bob = Math.sin(totalElapsed * 7) * 4;
+      ctx.save();
+      ctx.translate(28, -112 + bob);
+      ctx.fillStyle = '#00e676';
+      drawRoundRect(-22, -16, 44, 32, 12);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-11, -5);
+      ctx.lineTo(2, -5);
+      ctx.lineTo(2, -11);
+      ctx.lineTo(13, 0);
+      ctx.lineTo(2, 11);
+      ctx.lineTo(2, 5);
+      ctx.lineTo(-11, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawGuard(g, timePhase) {
+    const cfg = ROOM_CONFIGS[g.roomIdx];
+    ctx.save();
+    ctx.translate(g.x, g.y + g.slipJump);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4 - g.slipJump, 24, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (timePhase === 2 && (g.state === 'patrol' || g.state === 'chase')) {
+      const cone = ctx.createLinearGradient(0, -40, g.lookDir * 150, -20);
+      cone.addColorStop(0, 'rgba(255, 248, 180, 0.34)');
+      cone.addColorStop(1, 'rgba(255, 248, 180, 0)');
+      ctx.fillStyle = cone;
+      ctx.beginPath();
+      ctx.moveTo(g.lookDir * 14, -40);
+      ctx.lineTo(g.lookDir * 155, -72);
+      ctx.lineTo(g.lookDir * 155, 6);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    if (g.state === 'dizzy') {
+      ctx.rotate(0.22 * Math.sin(totalElapsed * 5));
+      ctx.translate(0, 12);
+    } else if (g.state === 'slipping') {
+      ctx.translate(0, -24);
+      ctx.rotate(g.slipAngle);
+      ctx.translate(0, 24);
+    }
+
+    ctx.save();
+    ctx.scale(g.lookDir || 1, 1);
+
+    const isRunning = g.state === 'run_noise' || g.state === 'chase';
+    const swing = g.state === 'dizzy' ? 0 : Math.sin(g.walkCycle) * (isRunning ? 14 : 7);
+
+    ctx.fillStyle = cfg.guardCap;
+    if (g.state === 'slipping') {
+      drawRoundRect(4, -22, 22, 9, 4);
+      ctx.fill();
+      drawRoundRect(8, -10, 22, 9, 4);
+      ctx.fill();
+    } else {
+      drawRoundRect(-11 + swing * 0.6, -22, 9, 22, 4);
+      ctx.fill();
+      drawRoundRect(2 - swing * 0.6, -22, 9, 22, 4);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = cfg.guardCoat;
+    drawRoundRect(-18, -58, 36, 38, 11);
+    ctx.fill();
+
+    if (g.roomIdx === 2) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-7, -56);
+      ctx.lineTo(7, -56);
+      ctx.lineTo(0, -36);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.arc(0, -53, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#f2c94c';
+      ctx.beginPath();
+      ctx.arc(3, -48, 2.5, 0, Math.PI * 2);
+      ctx.arc(3, -38, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = cfg.guardCoat;
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (isRunning || g.state === 'slipping') {
+      ctx.moveTo(-12, -50);
+      ctx.lineTo(-24, -68);
+      ctx.moveTo(12, -50);
+      ctx.lineTo(25, -66);
+    } else {
+      ctx.moveTo(-14, -50);
+      ctx.lineTo(-18, -30 - swing * 0.3);
+      ctx.moveTo(14, -50);
+      ctx.lineTo(18, -30 + swing * 0.3);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffd8b4';
+    ctx.beginPath();
+    ctx.arc(0, -72, 15, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (g.roomIdx === 0) {
+      ctx.fillStyle = '#5c4b43';
+      drawRoundRect(-2, -69, 13, 4.5, 2);
+      ctx.fill();
+    } else if (g.roomIdx === 1) {
+      ctx.strokeStyle = '#2d232e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(6, -74, 4.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.arc(6, -74, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = cfg.guardCap;
+    drawRoundRect(-16, -91, 30, 12, 5);
+    ctx.fill();
+    ctx.fillStyle = '#111';
+    drawRoundRect(2, -82, 18, 4, 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd740';
+    ctx.beginPath();
+    ctx.arc(4, -85, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    if (g.state === 'alert' || g.state === 'run_noise' || g.state === 'chase') {
+      ctx.fillStyle = g.state === 'chase' ? '#ff5252' : '#ffeb3b';
+      drawStarShape(0, -108, 6, 14, 6, totalElapsed * 6);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Flustered Guard Sweat Drop while sprinting / chasing!
+    if (g.state === 'run_noise' || g.state === 'chase') {
+      const sPhase = (totalElapsed * 3.5 + g.id * 0.4) % 1;
+      drawSweatDrop(-g.lookDir * (20 + sPhase * 12), -82 + sPhase * 14, 6.5, 1 - sPhase * 0.5);
+    }
+
+    if (g.state === 'dizzy') {
+      for (let s = 0; s < 3; s++) {
+        const a = totalElapsed * 4.5 + (s * Math.PI * 2) / 3;
+        const sx = Math.cos(a) * 24;
+        const sy = -96 + Math.sin(a) * 7;
+        ctx.fillStyle = '#ffd740';
+        drawStarShape(sx, sy, 5, 8, 3.8, a);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Unified Slim Bright Top Ribbon HUD + Room Photo Strip (Zero Text!)
+  // =========================================================
+  function drawMiniRoomBadgeIcon(r, rx, ry, sc = 1) {
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.scale(sc, sc);
+    if (r === 0) {
+      ctx.fillStyle = '#5c4328';
+      ctx.beginPath();
+      ctx.moveTo(-15, -6);
+      ctx.lineTo(0, -15);
+      ctx.lineTo(15, -6);
+      ctx.closePath();
+      ctx.fill();
+      [-10, 0, 10].forEach(px => ctx.fillRect(px - 2, -4, 4, 14));
+      ctx.fillRect(-15, 10, 30, 3.5);
+    } else if (r === 1) {
+      ctx.fillStyle = '#1f6b4a';
+      drawRoundRect(-14, -10, 13, 20, 2.5);
+      ctx.fill();
+      drawRoundRect(1, -10, 13, 20, 2.5);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#9e2a47';
+      ctx.beginPath();
+      ctx.arc(0, 7, 13, Math.PI, 0);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, -8, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(-15, 8, 30, 3.5);
+    }
+    ctx.restore();
+  }
+
+  function drawGuardCapIcon(cx, cy, scale, lit) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = lit ? 1.0 : 0.25;
+    ctx.fillStyle = lit ? '#283e78' : '#9e978e';
+    drawRoundRect(-14, -9, 28, 12, 4.5);
+    ctx.fill();
+    ctx.fillStyle = '#111625';
+    drawRoundRect(-16, 2, 32, 4.5, 2);
+    ctx.fill();
+    ctx.fillStyle = lit ? '#ffd740' : '#ccc';
+    ctx.beginPath();
+    ctx.arc(0, -2.5, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawThumbnailObject(type, cx, cy, scale = 1) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    if (type.includes('plate') || type === 'lib_book_tower') {
+      ctx.translate(0, 6);
+      drawObjectIllustration(type, 56, 14, true, 1);
+    } else if (type === 'museum_big_painting') {
+      ctx.translate(0, 22);
+      ctx.scale(0.38, 0.38);
+      drawObjectIllustration(type, 76, 130, false, 0);
+    } else {
+      ctx.translate(0, 22);
+      ctx.scale(0.4, 0.4);
+      drawObjectIllustration(type, 62, 128, false, 0);
+    }
+    ctx.restore();
+  }
+
+  function drawUnifiedBrightRibbon(timePhase) {
+    ctx.save();
+
+    // 1. Single Slim Bright Cream-Gold Ribbon across the Top (No Dark Panels!)
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.12)';
+    drawRoundRect(16, 11, 1248, 60, 30);
+    ctx.fill();
+
+    const ribGrad = ctx.createLinearGradient(0, 8, 0, 68);
+    ribGrad.addColorStop(0, 'rgba(255, 252, 244, 0.96)');
+    ribGrad.addColorStop(1, 'rgba(255, 241, 214, 0.94)');
+    ctx.fillStyle = ribGrad;
+    drawRoundRect(16, 8, 1248, 60, 30);
+    ctx.fill();
+
+    ctx.strokeStyle = '#e8b954';
+    ctx.lineWidth = 3;
+    drawRoundRect(16, 8, 1248, 60, 30);
+    ctx.stroke();
+
+    // Soft vertical dividers inside the ribbon
+    ctx.strokeStyle = 'rgba(210, 170, 95, 0.35)';
+    ctx.lineWidth = 2;
+    [418, 704, 904, 1198].forEach(dx => {
+      ctx.beginPath();
+      ctx.moveTo(dx, 16);
+      ctx.lineTo(dx, 60);
+      ctx.stroke();
+    });
+
+    // ---------------------------------------------------------
+    // SECTION A (x: 26..412): Big Visible Collected Object Pictures!
+    // ---------------------------------------------------------
+    const bookSc = 1 + ribbonItemPulse * 0.2;
+    ctx.save();
+    ctx.translate(56, 38);
+    ctx.scale(bookSc, bookSc);
+    ctx.fillStyle = '#ff758f';
+    drawRoundRect(-22, -18, 44, 36, 9);
+    ctx.fill();
+    ctx.fillStyle = '#fffdf7';
+    drawRoundRect(-18, -14, 16, 28, 3);
+    ctx.fill();
+    drawRoundRect(2, -14, 16, 28, 3);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    drawStarShape(10, 0, 5, 6, 2.8);
+    ctx.fill();
+    ctx.fillStyle = '#4ea8de';
+    ctx.beginPath();
+    ctx.arc(-10, 0, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Up to 7 Large Vivid Picture Medallions of Broken Object Types piled visibly!
+    const recentTypes = collectedOrder.slice(-7);
+    for (let s = 0; s < 7; s++) {
+      const sx = 110 + s * 43;
+      const sy = 38;
+      const itemType = recentTypes[s];
+      if (itemType) {
+        const b = collectionBounce[itemType] || 0;
+        const sc = 1 + Math.sin(b * Math.PI) * 0.26;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, 0, 19.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = getObjectAccentColor(itemType);
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+        drawThumbnailObject(itemType, 0, 0, 0.72);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = 'rgba(210, 185, 140, 0.28)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ---------------------------------------------------------
+    // SECTION B (x: 424..698): Big Sparkling Chain Stars Piling Up!
+    // ---------------------------------------------------------
+    const leadStarSc = 1 + ribbonStarPulse * 0.25;
+    ctx.save();
+    ctx.translate(454, 38);
+    ctx.scale(leadStarSc, leadStarSc);
+    ctx.fillStyle = '#ffb300';
+    drawStarShape(0, 0, 5, 22, 10, totalElapsed * 1.2);
+    ctx.fill();
+    ctx.fillStyle = '#fff59d';
+    drawStarShape(0, 0, 5, 12, 5.5, totalElapsed * 1.2);
+    ctx.fill();
+    ctx.restore();
+
+    // Cluster of Big Golden & Rainbow Stars visibly stacking across the tray!
+    const visibleStars = Math.min(totalChainStars, 20);
+    for (let i = 0; i < 10; i++) {
+      const col = i;
+      const sx = 492 + col * 20;
+      const sy = 38 + (i % 2 === 0 ? -6 : 6);
+      const hasFirstLayer = i < visibleStars;
+      const hasSecondSuperLayer = (i + 10) < visibleStars;
+      if (hasFirstLayer) {
+        const isSuper = hasSecondSuperLayer || (i % 4 === 3);
+        ctx.fillStyle = hasSecondSuperLayer ? '#ff4d8d' : (isSuper ? '#ff9100' : '#ffd600');
+        const r = hasSecondSuperLayer ? 14.5 : 12.5;
+        drawStarShape(sx, sy, 5, r, r * 0.46, i * 0.3);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(220, 190, 130, 0.32)';
+        drawStarShape(sx, sy, 5, 9.5, 4.4);
+        ctx.fill();
+      }
+    }
+
+    // ---------------------------------------------------------
+    // SECTION C (x: 710..898): 3 Room Badges (Museum->Library->Restaurant) + Time Sun/Moon
+    // ---------------------------------------------------------
+    for (let r = 0; r < 3; r++) {
+      const rx = 736 + r * 44;
+      const active = r === currentRoomIdx;
+      ctx.fillStyle = active ? '#ffd54f' : 'rgba(215, 195, 160, 0.35)';
+      drawRoundRect(rx - 18, 20, 36, 36, 10);
+      ctx.fill();
+      if (active) {
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+      drawMiniRoomBadgeIcon(r, rx, 38, 0.85);
+    }
+
+    // Time-of-day dial (Sun / Sunset / Moon)
+    const tx = 874;
+    ctx.fillStyle = timePhase === 0 ? '#4fc3f7' : (timePhase === 1 ? '#ff8a65' : '#3949ab');
+    ctx.beginPath();
+    ctx.arc(tx, 38, 17, 0, Math.PI * 2);
+    ctx.fill();
+    if (timePhase === 0) {
+      ctx.fillStyle = '#fff176';
+      ctx.beginPath();
+      ctx.arc(tx, 38, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (timePhase === 1) {
+      ctx.fillStyle = '#ffe082';
+      ctx.beginPath();
+      ctx.arc(tx, 43, 8.5, Math.PI, 0);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#fff59d';
+      ctx.beginPath();
+      ctx.arc(tx - 2, 38, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#3949ab';
+      ctx.beginPath();
+      ctx.arc(tx + 2, 35, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ---------------------------------------------------------
+    // SECTION D (x: 912..1192): Polaroid Snapshots of Previous Messy Rooms + Guard Caps!
+    // ---------------------------------------------------------
+    for (let p = 0; p < 3; p++) {
+      const px = 940 + p * 52;
+      const py = 38;
+      const photo = roomPhotos[p];
+      if (photo) {
+        const popSc = 1 + Math.sin(photo.popAnim * Math.PI) * 0.35;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(photo.tilt);
+        ctx.scale(popSc, popSc);
+        ctx.fillStyle = 'rgba(0,0,0,0.18)';
+        drawRoundRect(-23, -18, 48, 38, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        drawRoundRect(-24, -20, 48, 38, 4);
+        ctx.fill();
+        ctx.drawImage(photo.img, -20, -16, 40, 27);
+        ctx.strokeStyle = '#e0c080';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(-20, -16, 40, 27);
+        ctx.restore();
+      } else {
+        // Empty dashed photo frame slot waiting for messy room snapshot!
+        ctx.strokeStyle = 'rgba(195, 165, 115, 0.45)';
+        ctx.lineWidth = 1.5;
+        drawRoundRect(px - 20, py - 15, 40, 30, 4);
+        ctx.stroke();
+      }
+    }
+
+    // Guard Caps indicator (2 or 3 guards)
+    for (let c = 0; c < 3; c++) {
+      const lit = c < Math.max(guards.length, nextRoomGuardCount);
+      drawGuardCapIcon(1108 + c * 32, 39, lit ? 0.86 : 0.74, lit);
+    }
+
+    // ---------------------------------------------------------
+    // SECTION E (x: 1202..1260): Speaker Toggle Icon
+    // ---------------------------------------------------------
+    ctx.save();
+    ctx.translate(1231, 38);
+    ctx.fillStyle = '#5c4b37';
+    ctx.beginPath();
+    ctx.moveTo(-10, -5);
+    ctx.lineTo(-3, -5);
+    ctx.lineTo(4, -12);
+    ctx.lineTo(4, 12);
+    ctx.lineTo(-3, 5);
+    ctx.lineTo(-10, 5);
+    ctx.closePath();
+    ctx.fill();
+    if (SFX.isMuted()) {
+      ctx.strokeStyle = '#e53935';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(-12, -12);
+      ctx.lineTo(12, 12);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#29b6f6';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(5, 0, 8, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(5, 0, 13, -0.7, 0.7);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawZoomedRoomPhoto() {
+    if (!activeZoomPhoto) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 12, 24, 0.65)';
+    ctx.fillRect(-300, -300, VW + 600, VH + 600);
+
+    ctx.translate(VW * 0.5, VH * 0.5);
+    ctx.rotate(activeZoomPhoto.tilt * 0.6);
+    ctx.fillStyle = '#ffffff';
+    drawRoundRect(-290, -210, 580, 420, 20);
+    ctx.fill();
+    ctx.strokeStyle = '#ffd54f';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    ctx.drawImage(activeZoomPhoto.img, -264, -184, 528, 330);
+    drawMiniRoomBadgeIcon(activeZoomPhoto.roomIdx, 0, 176, 1.15);
+    ctx.restore();
+  }
+
+  function drawCollectionAlbum() {
+    if (albumOpenAnim <= 0) return;
+    ctx.save();
+    ctx.fillStyle = `rgba(14, 10, 24, ${0.68 * albumOpenAnim})`;
+    ctx.fillRect(-300, -300, VW + 600, VH + 600);
+
+    const sc = 0.85 + 0.15 * albumOpenAnim;
+    ctx.translate(VW * 0.5, VH * 0.5);
+    ctx.scale(sc, sc);
+    ctx.translate(-VW * 0.5, -VH * 0.5);
+
+    ctx.fillStyle = '#fff9ef';
+    drawRoundRect(156, 86, 968, 632, 28);
+    ctx.fill();
+    ctx.strokeStyle = '#e2b04a';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    const rowBg = ['rgba(166, 44, 59, 0.09)', 'rgba(31, 107, 74, 0.09)', 'rgba(125, 34, 57, 0.09)'];
+    for (let r = 0; r < 3; r++) {
+      ctx.fillStyle = rowBg[r];
+      drawRoundRect(184, 162 + r * 166, 912, 148, 18);
+      ctx.fill();
+    }
+
+    // 21 Sticker Cards (7 columns x 3 rows)
+    const startX = 198;
+    const startY = 172;
+    const cellW = 128;
+    const cellH = 166;
+
+    COLLECTION_TYPES.forEach((item, idx) => {
+      const col = idx % 7;
+      const row = Math.floor(idx / 7);
+      const cx = startX + col * cellW + 56;
+      const cy = startY + row * cellH + 64;
+      const unlocked = collectedSet.has(item.id);
+      const b = collectionBounce[item.id] || 0;
+      const cardScale = 1 + Math.sin(b * Math.PI) * 0.22;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(cardScale, cardScale);
+
+      ctx.fillStyle = unlocked ? '#ffffff' : '#e6dfd3';
+      drawRoundRect(-52, -54, 104, 108, 15);
+      ctx.fill();
+      ctx.strokeStyle = unlocked ? item.color : '#c7bfb2';
+      ctx.lineWidth = unlocked ? 3.5 : 2;
+      ctx.stroke();
+
+      ctx.save();
+      if (!unlocked) {
+        ctx.globalAlpha = 0.22;
+        ctx.filter = 'grayscale(100%) brightness(45%)';
+      }
+      if (item.id.includes('plate') || item.id === 'lib_book_tower') {
+        ctx.translate(0, 12);
+        ctx.scale(0.92, 0.92);
+        drawObjectIllustration(item.id, 66, 14, true, 2);
+      } else if (item.id === 'museum_big_painting') {
+        ctx.translate(0, 38);
+        ctx.scale(0.56, 0.56);
+        drawObjectIllustration(item.id, 76, 130, false, 0);
+      } else {
+        ctx.translate(0, 40);
+        ctx.scale(0.6, 0.6);
+        drawObjectIllustration(item.id, 64, 138, false, 0);
+      }
+      ctx.restore();
+
+      if (unlocked) {
+        ctx.fillStyle = '#ffd740';
+        drawStarShape(36, -38, 5, 9.5, 4.2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // Pictorial Red Close Cross Button
+    ctx.fillStyle = '#ef5350';
+    ctx.beginPath();
+    ctx.arc(1095, 122, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(1084, 111);
+    ctx.lineTo(1106, 133);
+    ctx.moveTo(1106, 111);
+    ctx.lineTo(1084, 133);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Main Render Loop
+  // =========================================================
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#1d1828';
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.save();
+    const shakeX = screenShake > 0 ? (Math.random() - 0.5) * screenShake : 0;
+    const shakeY = screenShake > 0 ? (Math.random() - 0.5) * screenShake : 0;
+    ctx.translate(viewOffsetX + shakeX * viewScale, viewOffsetY + shakeY * viewScale);
+    ctx.scale(viewScale, viewScale);
+
+    const timePhase = getTimePhase();
+    const st = roomsState[currentRoomIdx];
+
+    // 1. Room Architecture & Windows
+    drawRoomBackground(currentRoomIdx, timePhase);
+
+    // 2. Wall-mounted items
+    st.objects.forEach(o => {
+      if (o.wallItem) drawSceneObject(o, false);
+    });
+
+    // 3. Persistent Floor Clutter & Fallen Debris
+    drawPersistentClutter(st.clutter);
+    st.objects.forEach(o => {
+      if (!o.wallItem && o.state === 'fallen') {
+        drawSceneObject(o, false);
+      }
+    });
+
+    // 4. Pictorial Green Arrow Guidance from Kid to Exit Door
+    drawKidDoorGuide();
+
+    // 5. Noise Ripple Rings
+    noiseRings.forEach(nr => {
+      ctx.strokeStyle = `rgba(255, 235, 120, ${Math.max(0, nr.alpha)})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(nr.x, nr.y, nr.r, nr.r * 0.36, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // 6. Depth-sorted Upright/Falling Objects, Stands, Enlarged Kid & Guards
+    const renderList = [];
+    st.stands.forEach(sd => {
+      renderList.push({ sortY: sd.aisleY - 2, kind: 'stand', ref: sd });
+    });
+
+    const showDragHint = tutorialTimer > 1.0 && st.brokenCount < 3;
+    st.objects.forEach(o => {
+      if (!o.wallItem && o.state !== 'fallen') {
+        const sy = o.aisleY + (o.isPlate ? o.plateIndex * 0.05 : 0);
+        renderList.push({ sortY: sy, kind: 'obj', ref: o });
+      }
+    });
+
+    renderList.push({ sortY: kid.y + 1, kind: 'kid', ref: kid });
+    guards.forEach(g => {
+      renderList.push({ sortY: g.y + 2, kind: 'guard', ref: g });
+    });
+
+    renderList.sort((a, b) => a.sortY - b.sortY);
+
+    for (let i = 0; i < renderList.length; i++) {
+      const item = renderList[i];
+      if (item.kind === 'stand') drawTowerStand(item.ref);
+      else if (item.kind === 'obj') drawSceneObject(item.ref, showDragHint);
+      else if (item.kind === 'kid') drawKid();
+      else if (item.kind === 'guard') drawGuard(item.ref, timePhase);
+    }
+
+    // 7. Particles & Chain Constellation Stars
+    particles.forEach(pt => {
+      const alpha = Math.max(0, pt.life / pt.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = pt.color;
+      if (pt.kind === 'star' || pt.kind === 'chain_badge') {
+        drawStarShape(pt.x, pt.y, 5, pt.size, pt.size * 0.45);
+        ctx.fill();
+        if (pt.kind === 'chain_badge') {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      } else {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // 8. Unified Slim Bright Top Ribbon
+    drawUnifiedBrightRibbon(timePhase);
+
+    // 9. Flying Chain Stars & Unlocked Object Pictures zooming into Top Ribbon!
+    flyingRewards.forEach(fr => {
+      if (fr.t < 0) return;
+      ctx.save();
+      ctx.translate(fr.x, fr.y);
+      if (fr.kind === 'star') {
+        ctx.fillStyle = '#ffd740';
+        drawStarShape(0, 0, 5, 18, 8, totalElapsed * 8);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, 0, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        drawThumbnailObject(fr.objType, 0, 0, 0.92);
+      }
+      ctx.restore();
+    });
+
+    // 10. Camera Shutter Flash & Room Transition Curtain
+    if (cameraFlash > 0) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${cameraFlash * 0.65})`;
+      ctx.fillRect(-400, -300, VW + 800, VH + 600);
+    }
+    if (transitionAnim > 0) {
+      const curtain = Math.sin(transitionAnim * Math.PI);
+      ctx.fillStyle = `rgba(25, 20, 38, ${Math.min(1, curtain * 1.35)})`;
+      ctx.fillRect(-400, -300, VW + 800, VH + 600);
+    }
+
+    // 11. Modals (Sticker Album or Zoomed Messy Room Photo)
+    if (albumOpenAnim > 0) {
+      drawCollectionAlbum();
+    }
+    if (activeZoomPhoto) {
+      drawZoomedRoomPhoto();
+    }
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
