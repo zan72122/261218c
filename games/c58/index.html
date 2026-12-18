@@ -1,0 +1,2005 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>おとなりへ、どうぞ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #080d1c;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 0 42px rgba(0, 0, 0, 0.78);
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // iPad landscape friendly logical resolution
+  const W = 1200;
+  const H = 800;
+  let scale = 1;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    scale = Math.min(winW / W, winH / H);
+    canvas.style.width = Math.floor(W * scale) + 'px';
+    canvas.style.height = Math.floor(H * scale) + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Deterministic PRNG for decorative stars/patterns
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261218);
+
+  // --- Procedural Web Audio (Zero External Resources) ---
+  let audioCtx = null;
+  function ensureAudio() {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    } catch (e) {}
+  }
+
+  function playFootstep(volume, pitch) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    try {
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(150, now);
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(92 * pitch, now);
+      osc.frequency.exponentialRampToValueAtTime(34 * pitch, now + 0.32);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(Math.min(0.45, volume), now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.38);
+    } catch (e) {}
+  }
+
+  function playLightMove(f1, f2) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    try {
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f1, now);
+      osc.frequency.exponentialRampToValueAtTime(f2, now + 0.17);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.2);
+    } catch (e) {}
+  }
+
+  function playTossBoing() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    try {
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(270, now);
+      osc.frequency.exponentialRampToValueAtTime(640, now + 0.13);
+      osc.frequency.exponentialRampToValueAtTime(410, now + 0.27);
+      gain.gain.setValueAtTime(0.17, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.29);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.31);
+    } catch (e) {}
+  }
+
+  function playHandStamp(idx) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    try {
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const base = 185 + idx * 32;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 0.62, now + 0.24);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.24, now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.27);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.3);
+    } catch (e) {}
+  }
+
+  function playFutonChime() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    try {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((freq, i) => {
+        const now = audioCtx.currentTime + i * 0.09;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now);
+        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.4);
+      });
+    } catch (e) {}
+  }
+
+  // --- Geometry Helper ---
+  function roundRectPath(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  // --- World Layout: Tall Houses Filling Upper Screen (6 Houses, 24 Windows, 24 Street Items) ---
+  const GROUND_Y = 708;
+  const MY_HOUSE_INDEX = 2;
+
+  // Compact starry upper band (since tall houses rise up to y ~ 155-220, leaving no empty upper half!)
+  const stars = Array.from({ length: 58 }, () => ({
+    x: 20 + rng() * (W - 40),
+    y: 16 + rng() * 250,
+    r: rng() < 0.35 ? 2.4 : 1.4,
+    phase: rng() * Math.PI * 2
+  }));
+
+  // Tall 3-story houses (heights 385-430px + tall roofs 95-118px -> roof peaks around y = 165..220!)
+  const houseConfigs = [
+    {
+      x: 105, w: 164, h: 392, roofH: 104, wall: '#2f456e', roof: '#1c2a48', trim: '#5372ab', roofType: 'gable',
+      wins: [
+        { rx: 0,   ry: -332, w: 54, h: 54, roundTop: true },
+        { rx: -40, ry: -228, w: 52, h: 68 },
+        { rx: 40,  ry: -228, w: 52, h: 68 },
+        { rx: -36, ry: -108, w: 56, h: 76 }
+      ]
+    },
+    {
+      x: 294, w: 172, h: 416, roofH: 96, wall: '#2c575c', roof: '#1a383d', trim: '#4f8a91', roofType: 'hip',
+      wins: [
+        { rx: -42, ry: -344, w: 52, h: 62 },
+        { rx: 42,  ry: -344, w: 52, h: 62 },
+        { rx: -42, ry: -228, w: 52, h: 68 },
+        { rx: 42,  ry: -112, w: 56, h: 76 }
+      ]
+    },
+    {
+      // My House (index 2): Tall house with 3 upper windows + huge cutaway bedroom window showing bed & futon pile!
+      x: 500, w: 204, h: 432, roofH: 112, wall: '#5c4669', roof: '#3a2747', trim: '#9573a8', roofType: 'gable', isMyHouse: true,
+      wins: [
+        { rx: 0,   ry: -366, w: 62, h: 56, roundTop: true },
+        { rx: -50, ry: -268, w: 54, h: 64 },
+        { rx: 50,  ry: -268, w: 54, h: 64 },
+        { rx: 0,   ry: -118, w: 168, h: 168, isBedroom: true }
+      ]
+    },
+    {
+      x: 712, w: 168, h: 406, roofH: 114, wall: '#5e4f3c', roof: '#3b3022', trim: '#8f7b5e', roofType: 'steep',
+      wins: [
+        { rx: 0,   ry: -342, w: 56, h: 58, roundTop: true },
+        { rx: -40, ry: -232, w: 52, h: 68 },
+        { rx: 40,  ry: -232, w: 52, h: 68 },
+        { rx: 36,  ry: -110, w: 56, h: 76 }
+      ]
+    },
+    {
+      x: 904, w: 174, h: 420, roofH: 96, wall: '#423d6b', roof: '#272347', trim: '#6e67ab', roofType: 'hip',
+      wins: [
+        { rx: -42, ry: -348, w: 52, h: 62 },
+        { rx: 42,  ry: -348, w: 52, h: 62 },
+        { rx: -42, ry: -230, w: 52, h: 68 },
+        { rx: -40, ry: -112, w: 56, h: 76 }
+      ]
+    },
+    {
+      x: 1096, w: 166, h: 396, roofH: 106, wall: '#2d4e66', roof: '#1b3345', trim: '#5180a1', roofType: 'gable',
+      wins: [
+        { rx: 0,   ry: -334, w: 54, h: 54, roundTop: true },
+        { rx: -40, ry: -228, w: 52, h: 68 },
+        { rx: 40,  ry: -228, w: 52, h: 68 },
+        { rx: 36,  ry: -108, w: 56, h: 76 }
+      ]
+    }
+  ];
+
+  const houses = [];
+  const allWindows = [];
+
+  houseConfigs.forEach((cfg, hIdx) => {
+    const house = {
+      index: hIdx,
+      x: cfg.x,
+      y: GROUND_Y,
+      w: cfg.w,
+      h: cfg.h,
+      roofH: cfg.roofH,
+      wall: cfg.wall,
+      roof: cfg.roof,
+      trim: cfg.trim,
+      roofType: cfg.roofType,
+      isMyHouse: !!cfg.isMyHouse,
+      windows: [],
+      handprintCount: 0,
+      wobble: 0,
+      panicProgress: 0,
+      sweatTimer: 0,
+      rejectFlash: 0
+    };
+    cfg.wins.forEach((wCfg, wLocalIdx) => {
+      const win = {
+        id: allWindows.length,
+        houseIndex: hIdx,
+        localIndex: wLocalIdx,
+        x: cfg.x + wCfg.rx,
+        y: GROUND_Y + wCfg.ry,
+        w: wCfg.w,
+        h: wCfg.h,
+        isBedroom: !!wCfg.isBedroom,
+        roundTop: !!wCfg.roundTop,
+        handprints: [],
+        stampPop: 0
+      };
+      house.windows.push(win);
+      allWindows.push(win);
+    });
+    houses.push(house);
+  });
+  // Houses: 6, Windows: 24 (>= 18)
+
+  // 24 Street Objects (>= 15): 2 tall utility poles, 5 fences, 6 tall trees, 6 streetlights, 3 mailboxes, 1 bush, 1 cat
+  const streetObjects = [
+    { type: 'pole', x: 200, y: GROUND_Y },
+    { type: 'pole', x: 808, y: GROUND_Y },
+    { type: 'fence', x: 199, y: GROUND_Y, w: 34 },
+    { type: 'fence', x: 392, y: GROUND_Y, w: 34 },
+    { type: 'fence', x: 611, y: GROUND_Y, w: 34 },
+    { type: 'fence', x: 808, y: GROUND_Y, w: 34 },
+    { type: 'fence', x: 1001, y: GROUND_Y, w: 34 },
+    { type: 'tree', x: 20,   y: GROUND_Y, s: 1.25, hue: '#1c3e4a' },
+    { type: 'tree', x: 200,  y: GROUND_Y, s: 1.05, hue: '#20454f' },
+    { type: 'tree', x: 390,  y: GROUND_Y, s: 1.12, hue: '#1b3b47' },
+    { type: 'tree', x: 614,  y: GROUND_Y, s: 1.08, hue: '#214752' },
+    { type: 'tree', x: 1002, y: GROUND_Y, s: 1.1,  hue: '#1f424d' },
+    { type: 'tree', x: 1182, y: GROUND_Y, s: 1.26, hue: '#1a3845' },
+    { type: 'lamp', x: 46,   y: GROUND_Y + 6 },
+    { type: 'lamp', x: 222,  y: GROUND_Y + 6 },
+    { type: 'lamp', x: 408,  y: GROUND_Y + 6 },
+    { type: 'lamp', x: 626,  y: GROUND_Y + 6 },
+    { type: 'lamp', x: 826,  y: GROUND_Y + 6 },
+    { type: 'lamp', x: 1020, y: GROUND_Y + 6 },
+    { type: 'mailbox', x: 170, y: GROUND_Y + 8, color: '#a84251' },
+    { type: 'mailbox', x: 588, y: GROUND_Y + 8, color: '#e05e5e' },
+    { type: 'mailbox', x: 976, y: GROUND_Y + 8, color: '#4c80ab' },
+    { type: 'bush', x: 786, y: GROUND_Y + 6, s: 1.18 },
+    { type: 'cat',  x: 424, y: GROUND_Y + 5 }
+  ];
+
+  // --- Accumulating Futons on Player's Bed ---
+  const futonStyles = [
+    { base: '#f57878', pat: '#ffe0e0', kind: 'dots' },
+    { base: '#58a6db', pat: '#d6f0ff', kind: 'stripes' },
+    { base: '#76c97b', pat: '#e0ffe2', kind: 'stars' },
+    { base: '#eba944', pat: '#fff2c7', kind: 'waves' },
+    { base: '#a776eb', pat: '#eedbff', kind: 'dots' },
+    { base: '#ed77b4', pat: '#ffdbed', kind: 'stars' },
+    { base: '#4dc2b6', pat: '#d1faf6', kind: 'stripes' },
+    { base: '#e6cf55', pat: '#fffad4', kind: 'waves' }
+  ];
+
+  // Start with 2 cozy futons on the bed, and add +1 crisp new futon after every single visit!
+  const futons = [
+    { ...futonStyles[0], squash: 0, glow: 0 },
+    { ...futonStyles[1], squash: 0, glow: 0 }
+  ];
+
+  // --- Game State (Starts IMMEDIATELY active so giant shadow is visible & moving from frame 1!) ---
+  let globalTime = 0;
+  let nightIndex = 0;
+  let nightProgress = 0.04; // Starts right away with shadow looming over the roofs!
+  const NIGHT_DURATION = 16.5; // Fast, engaging pacing for a 5-year-old so handprints & futons accumulate quickly
+
+  // Modes: 'NIGHT_ACTIVE', 'SHADOW_PEEK', 'DAWN_FUTON'
+  let gameMode = 'NIGHT_ACTIVE';
+  let modeTimer = 0;
+  let hasDraggedEver = false;
+
+  // Stage config:
+  // Stage 1 (0.00 - 0.34): Footstep tremors + Giant shadow head & shoulders clearly looming behind roofs, slow walk (1 handprint)
+  // Stage 2 (0.34 - 0.67): Giant emerges full-height bigger than roofs, medium walk speed (2 handprints!)
+  // Stage 3 (0.67 - 1.00): Neighbors panic & toss light back! Fast walk speed & rapid footsteps (3 handprints!)
+  function getStageByProgress(p) {
+    if (p < 0.34) return 1;
+    if (p < 0.67) return 2;
+    return 3;
+  }
+
+  function getHandprintsForStage(stage) {
+    // Stage progression directly increases handprints left on the window (1 -> 2 -> 3)
+    return stage;
+  }
+
+  function getWalkSpeedForStage(stage) {
+    // Stage progression directly increases shadow walking speed & step tempo
+    if (stage === 1) return { moveSpeed: 105, stepInterval: 1.15, shake: 3.5 };
+    if (stage === 2) return { moveSpeed: 175, stepInterval: 0.78, shake: 5.5 };
+    return { moveSpeed: 255, stepInterval: 0.48, shake: 8.0 };
+  }
+
+  // Draggable Window Light State
+  const myBedroomWindow = houses[MY_HOUSE_INDEX].windows[3];
+  const light = {
+    windowId: myBedroomWindow.id,
+    x: myBedroomWindow.x,
+    y: myBedroomWindow.y,
+    dragging: false,
+    pointerId: null,
+    holdDuration: 0,
+    flying: false,
+    flyFromX: 0,
+    flyFromY: 0,
+    flyToWinId: myBedroomWindow.id,
+    flyT: 0,
+    flyDur: 0.48,
+    pulse: 0
+  };
+
+  // Giant Rounded Shadow State (Visible from frame 1 behind houses, taller than roofs!)
+  const shadow = {
+    x: houses[MY_HOUSE_INDEX].x - 75, // Slightly offset at start so horizontal walk toward lit house is immediately visible
+    lookX: myBedroomWindow.x,
+    lookY: myBedroomWindow.y,
+    depth: 0.15,
+    stageAtArrival: 3,
+    stepPhase: 0,
+    stepTimer: 0.25,
+    bob: 0,
+    lean: 0,
+    noticeTimer: 0,
+    stampsToMake: 3,
+    stampsDone: 0,
+    activeStampHand: null, // { x, y, alpha, scale, rot }
+    happyEyes: false,
+    fadeAlpha: 1
+  };
+
+  // Screen & Particle Effects
+  let groundBounce = 0;
+  let screenShakeX = 0;
+  let screenShakeY = 0;
+  const ripples = [];
+  const sparkles = [];
+  const sweatDrops = [];
+  const handRipples = [];
+  let fallingFuton = null;
+  let kidCheerTimer = 0;
+
+  function getTargetWindow() {
+    if (light.flying) return allWindows[light.flyToWinId];
+    return allWindows[light.windowId];
+  }
+
+  function getShadowGoalX() {
+    if (light.dragging) {
+      return Math.max(85, Math.min(W - 85, light.x));
+    }
+    const w = getTargetWindow();
+    return w.x;
+  }
+
+  // Pick 3 nearby distinct neighbor windows to show clear dotted transfer lines from the current light
+  function getSuggestedTransferWindows() {
+    const curWin = allWindows[light.windowId];
+    const curHouseIdx = curWin.houseIndex;
+    const neighborHouses = [];
+    if (curHouseIdx > 0) neighborHouses.push(houses[curHouseIdx - 1]);
+    if (curHouseIdx < houses.length - 1) neighborHouses.push(houses[curHouseIdx + 1]);
+    if (curHouseIdx === 0 && houses.length > 2) neighborHouses.push(houses[2]);
+    if (curHouseIdx === houses.length - 1 && houses.length > 2) neighborHouses.push(houses[houses.length - 3]);
+
+    const picks = [];
+    neighborHouses.forEach(nh => {
+      // Pick the closest window on that neighbor house + one upper window
+      const sorted = [...nh.windows].sort((a, b) =>
+        Math.hypot(a.x - curWin.x, a.y - curWin.y) - Math.hypot(b.x - curWin.x, b.y - curWin.y)
+      );
+      if (sorted[0]) picks.push(sorted[0]);
+      if (sorted[2] && picks.length < 3) picks.push(sorted[2]);
+    });
+    return picks;
+  }
+
+  function spawnSparkles(x, y, count, color) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+      const spd = 30 + Math.random() * 95;
+      sparkles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 24,
+        r: 2.8 + Math.random() * 3.8,
+        life: 1.0,
+        decay: 0.85 + Math.random() * 0.6,
+        color: color || '#ffe680'
+      });
+    }
+  }
+
+  function spawnSweat(house) {
+    for (let i = 0; i < 2; i++) {
+      const dir = i === 0 ? -1 : 1;
+      sweatDrops.push({
+        x: house.x + dir * (house.w * 0.38 + Math.random() * 14),
+        y: house.y - house.h - 24 - Math.random() * 24,
+        vx: dir * (40 + Math.random() * 30),
+        vy: -65 - Math.random() * 25,
+        life: 1.0
+      });
+    }
+  }
+
+  function findNearestWindow(px, py, excludeWinId = -1) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const w of allWindows) {
+      if (w.id === excludeWinId) continue;
+      const dx = px - w.x;
+      const dy = py - w.y;
+      const d = Math.hypot(dx, dy * 0.85);
+      if (d < bestDist) {
+        bestDist = d;
+        best = w;
+      }
+    }
+    return best || allWindows[0];
+  }
+
+  function moveLightToWindow(win, byPlayer = false) {
+    const prevWin = allWindows[light.windowId];
+    const prevHouse = prevWin.houseIndex;
+    light.windowId = win.id;
+    light.x = win.x;
+    light.y = win.y;
+    light.flying = false;
+
+    const h = houses[win.houseIndex];
+    h.panicProgress = 0;
+
+    if (prevHouse !== win.houseIndex) {
+      shadow.noticeTimer = 0.65;
+      if (!h.isMyHouse && h.handprintCount > 0) {
+        h.rejectFlash = 0.75;
+        h.wobble = 1.1;
+        spawnSweat(h);
+      }
+    }
+
+    if (byPlayer) {
+      playLightMove(587.33, 880);
+      spawnSparkles(win.x, win.y, 12, '#ffe47a');
+    }
+  }
+
+  // Neighbor light push-back (Stage 3 & handprint-heavy houses): avoids houses with lots of handprints!
+  function tossLightFromHouse(fromHouse) {
+    const candidates = houses.filter(h => h.index !== fromHouse.index);
+    let totalWeight = 0;
+    const weights = candidates.map(h => {
+      // Houses with more handprints strongly repel being chosen; My House is eagerly targeted!
+      let wt = 1 / (1 + h.handprintCount * 2.6);
+      if (h.isMyHouse) wt *= 2.3;
+      totalWeight += wt;
+      return wt;
+    });
+
+    let r = Math.random() * totalWeight;
+    let chosenHouse = candidates[0];
+    for (let i = 0; i < candidates.length; i++) {
+      r -= weights[i];
+      if (r <= 0) {
+        chosenHouse = candidates[i];
+        break;
+      }
+    }
+
+    let targetWin = chosenHouse.windows[0];
+    if (chosenHouse.isMyHouse) {
+      targetWin = chosenHouse.windows[Math.random() < 0.75 ? 3 : Math.floor(Math.random() * 3)];
+    } else {
+      const sorted = [...chosenHouse.windows].sort((a, b) => a.handprints.length - b.handprints.length);
+      targetWin = sorted[0];
+    }
+
+    light.flying = true;
+    light.flyFromX = light.x;
+    light.flyFromY = light.y;
+    light.flyToWinId = targetWin.id;
+    light.flyT = 0;
+    const speedBoost = Math.min(0.22, fromHouse.handprintCount * 0.05);
+    light.flyDur = Math.max(0.28, 0.52 - speedBoost);
+
+    fromHouse.wobble = 1.45;
+    fromHouse.panicProgress = 0;
+    spawnSweat(fromHouse);
+    playTossBoing();
+    shadow.noticeTimer = 0.55;
+  }
+
+  // Trigger peeking & stamping immediately (used either when night reaches climax OR shadow catches up late in Stage 3)
+  function beginShadowPeek(stageLevel) {
+    if (light.dragging) finishDrag();
+    gameMode = 'SHADOW_PEEK';
+    modeTimer = 0;
+    shadow.stageAtArrival = stageLevel;
+    shadow.stampsToMake = getHandprintsForStage(stageLevel); // 1, 2, or 3 big handprints!
+    shadow.stampsDone = 0;
+    shadow.activeStampHand = null;
+    shadow.happyEyes = false;
+    shadow.fadeAlpha = 1;
+    shadow.depth = 1.0;
+    houses.forEach(h => { h.panicProgress = 0; });
+  }
+
+  // --- Touch / Drag Controls (Drag Only, Wide Hit Area + Drag From Lit House) ---
+  function getCanvasCoords(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) / scale,
+      y: (e.clientY - rect.top) / scale
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    if (gameMode !== 'NIGHT_ACTIVE') return;
+
+    const p = getCanvasCoords(e);
+    const curWin = allWindows[light.windowId];
+    const curHouse = houses[curWin.houseIndex];
+
+    const distToOrb = Math.hypot(p.x - light.x, p.y - light.y);
+    const insideLitWindow = Math.abs(p.x - curWin.x) <= curWin.w * 0.75 + 40 &&
+                            Math.abs(p.y - curWin.y) <= curWin.h * 0.75 + 40;
+    const insideLitHouse = !light.flying &&
+                           Math.abs(p.x - curHouse.x) <= curHouse.w * 0.55 &&
+                           p.y >= curHouse.y - curHouse.h - 40 && p.y <= curHouse.y;
+
+    if (distToOrb <= 145 || insideLitWindow || insideLitHouse) {
+      hasDraggedEver = true;
+      light.dragging = true;
+      light.flying = false;
+      light.pointerId = e.pointerId;
+      light.holdDuration = 0;
+      light.x = Math.max(45, Math.min(W - 45, p.x));
+      light.y = Math.max(95, Math.min(GROUND_Y - 25, p.y));
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+      playLightMove(440, 660);
+      spawnSparkles(light.x, light.y, 9, '#fff099');
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!light.dragging || e.pointerId !== light.pointerId) return;
+    e.preventDefault();
+    const p = getCanvasCoords(e);
+    light.x = Math.max(45, Math.min(W - 45, p.x));
+    light.y = Math.max(95, Math.min(GROUND_Y - 25, p.y));
+
+    if (Math.random() < 0.5) {
+      sparkles.push({
+        x: light.x + (Math.random() - 0.5) * 18,
+        y: light.y + (Math.random() - 0.5) * 18,
+        vx: (Math.random() - 0.5) * 24,
+        vy: 12 + Math.random() * 24,
+        r: 2.4 + Math.random() * 2.5,
+        life: 0.75,
+        decay: 1.4,
+        color: '#ffe074'
+      });
+    }
+
+    const hoverWin = findNearestWindow(light.x, light.y);
+    const hoverHouse = houses[hoverWin.houseIndex];
+    if (!hoverHouse.isMyHouse && hoverHouse.handprintCount > 0) {
+      hoverHouse.wobble = Math.max(hoverHouse.wobble, 0.5 + hoverHouse.handprintCount * 0.14);
+    }
+  }, { passive: false });
+
+  function finishDrag(e) {
+    if (!light.dragging) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== light.pointerId) return;
+    light.dragging = false;
+    light.pointerId = null;
+    light.holdDuration = 0;
+    const targetWin = findNearestWindow(light.x, light.y);
+    moveLightToWindow(targetWin, true);
+  }
+
+  canvas.addEventListener('pointerup', finishDrag, { passive: false });
+  canvas.addEventListener('pointercancel', finishDrag, { passive: false });
+  window.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  // --- Next Night Cycle ---
+  function startNextNight() {
+    nightIndex++;
+    nightProgress = 0.02;
+    gameMode = 'NIGHT_ACTIVE';
+    modeTimer = 0;
+
+    // Light begins back in My House's big bedroom so the player pushes it away to neighbors again!
+    moveLightToWindow(myBedroomWindow, false);
+
+    shadow.depth = 0.12;
+    // Start shadow slightly to left or right so its approach walk is dramatic
+    shadow.x = nightIndex % 2 === 0 ? 220 : 960;
+    shadow.stepTimer = 0.35;
+    shadow.activeStampHand = null;
+    shadow.happyEyes = false;
+    shadow.fadeAlpha = 1;
+
+    houses.forEach(h => {
+      h.panicProgress = 0;
+      h.wobble = 0;
+    });
+  }
+
+  // --- Update Loop ---
+  function update(dt) {
+    globalTime += dt;
+    light.pulse += dt * 4.6;
+    groundBounce = Math.max(0, groundBounce - dt * 3.4);
+
+    if (groundBounce > 0.02) {
+      screenShakeX = Math.sin(globalTime * 54) * groundBounce * 5.5;
+      screenShakeY = Math.cos(globalTime * 46) * groundBounce * 4.5;
+    } else {
+      screenShakeX = 0;
+      screenShakeY = 0;
+    }
+
+    // Update particles & ripples
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += dt * rp.speed;
+      rp.alpha -= dt * 0.62;
+      if (rp.alpha <= 0) ripples.splice(i, 1);
+    }
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.life -= sp.decay * dt;
+      if (sp.life <= 0) sparkles.splice(i, 1);
+    }
+    for (let i = sweatDrops.length - 1; i >= 0; i--) {
+      const sw = sweatDrops[i];
+      sw.x += sw.vx * dt;
+      sw.y += sw.vy * dt;
+      sw.vy += 230 * dt;
+      sw.life -= dt * 1.65;
+      if (sw.life <= 0) sweatDrops.splice(i, 1);
+    }
+    for (let i = handRipples.length - 1; i >= 0; i--) {
+      const hr = handRipples[i];
+      hr.r += dt * 120;
+      hr.alpha -= dt * 1.05;
+      if (hr.alpha <= 0) handRipples.splice(i, 1);
+    }
+
+    houses.forEach(h => {
+      h.wobble = Math.max(0, h.wobble - dt * 2.5);
+      h.rejectFlash = Math.max(0, h.rejectFlash - dt * 1.4);
+    });
+    allWindows.forEach(w => {
+      w.stampPop = Math.max(0, w.stampPop - dt * 2.8);
+    });
+    futons.forEach(f => {
+      f.squash = Math.max(0, f.squash - dt * 2.6);
+      f.glow = Math.max(0, f.glow - dt * 0.9);
+    });
+    if (kidCheerTimer > 0) kidCheerTimer -= dt;
+
+    // Flying light arc when neighbors toss it back!
+    if (light.flying) {
+      light.flyT += dt / light.flyDur;
+      const dest = allWindows[light.flyToWinId];
+      const t = Math.min(1, light.flyT);
+      const arcH = 145 + Math.abs(dest.x - light.flyFromX) * 0.16;
+      light.x = light.flyFromX + (dest.x - light.flyFromX) * t;
+      light.y = light.flyFromY + (dest.y - light.flyFromY) * t - Math.sin(t * Math.PI) * arcH;
+
+      if (Math.random() < 0.7) {
+        sparkles.push({
+          x: light.x, y: light.y,
+          vx: (Math.random() - 0.5) * 26,
+          vy: (Math.random() - 0.5) * 26,
+          r: 2.8, life: 0.55, decay: 1.5, color: '#ffe380'
+        });
+      }
+
+      if (light.flyT >= 1) {
+        moveLightToWindow(dest, false);
+        playLightMove(659.25, 523.25);
+      }
+    } else if (light.dragging) {
+      light.holdDuration += dt;
+      if (gameMode === 'NIGHT_ACTIVE' && light.holdDuration > 2.5) {
+        finishDrag();
+      }
+    } else {
+      const win = allWindows[light.windowId];
+      light.x = win.x;
+      light.y = win.y;
+    }
+
+    if (gameMode === 'NIGHT_ACTIVE') {
+      nightProgress = Math.min(1, nightProgress + dt / NIGHT_DURATION);
+      const stage = getStageByProgress(nightProgress);
+      const walkCfg = getWalkSpeedForStage(stage);
+
+      // Depth rises smoothly from 0.12 (clearly visible behind roofs at start!) to 1.0 (towering right at windows)
+      shadow.depth = 0.12 + nightProgress * 0.88;
+
+      // Shadow walks horizontally toward whichever house/window holds the light, faster in later stages!
+      const goalX = getShadowGoalX();
+      const dx = goalX - shadow.x;
+      const maxStep = walkCfg.moveSpeed * dt;
+      if (Math.abs(dx) > 1.5) {
+        shadow.x += Math.max(-maxStep, Math.min(maxStep, dx * 2.6 * dt + Math.sign(dx) * walkCfg.moveSpeed * 0.55 * dt));
+      }
+      shadow.lean += (Math.max(-0.16, Math.min(0.16, dx * 0.0011)) - shadow.lean) * Math.min(1, dt * 7);
+      shadow.lookX += (light.x - shadow.lookX) * Math.min(1, dt * 8);
+      shadow.lookY += (light.y - shadow.lookY) * Math.min(1, dt * 8);
+      if (shadow.noticeTimer > 0) shadow.noticeTimer -= dt;
+
+      // Footsteps & Tremors (stronger and faster as stage 1 -> 2 -> 3 advances!)
+      shadow.stepTimer -= dt;
+      if (shadow.stepTimer <= 0) {
+        shadow.stepTimer = walkCfg.stepInterval;
+        shadow.stepPhase = (shadow.stepPhase + 1) % 2;
+        const bouncePower = stage === 1 ? 0.65 : (stage === 2 ? 0.88 : 1.15);
+        groundBounce = bouncePower;
+        playFootstep(0.2 + stage * 0.08, 0.9 + stage * 0.06);
+
+        // Footstep shockwave rings both behind roofs and on street
+        ripples.push({
+          x: shadow.x,
+          y: GROUND_Y + 6,
+          r: 26 + shadow.depth * 36,
+          alpha: 0.72,
+          speed: 95 + stage * 35
+        });
+      }
+      shadow.bob = Math.abs(Math.sin((1 - shadow.stepTimer / walkCfg.stepInterval) * Math.PI));
+
+      // Stage 3 (and nervous houses with accumulated handprints): Neighbor Light Push-Back!
+      if (!light.dragging && !light.flying) {
+        const activeWin = allWindows[light.windowId];
+        const activeHouse = houses[activeWin.houseIndex];
+        const earlySkittish = !activeHouse.isMyHouse && activeHouse.handprintCount >= 2 && stage >= 2;
+
+        if (!activeHouse.isMyHouse && (stage === 3 || earlySkittish)) {
+          // Handprint accumulation chain: more handprints = way faster panic & throw-back!
+          const reactionTime = Math.max(0.58, 2.35 / (1 + activeHouse.handprintCount * 0.75));
+          activeHouse.panicProgress += dt / reactionTime;
+          activeHouse.wobble = Math.max(activeHouse.wobble, 0.4 + activeHouse.panicProgress * 0.9);
+          activeHouse.sweatTimer += dt;
+          if (activeHouse.sweatTimer > Math.max(0.22, 0.5 - activeHouse.handprintCount * 0.08)) {
+            activeHouse.sweatTimer = 0;
+            spawnSweat(activeHouse);
+          }
+
+          if (activeHouse.panicProgress >= 1) {
+            tossLightFromHouse(activeHouse);
+          }
+        }
+      }
+
+      // When night reaches end, giant shadow peeks into the lit window and leaves stage-based handprints!
+      if (nightProgress >= 1 && !light.flying) {
+        beginShadowPeek(stage);
+      }
+    } else if (gameMode === 'SHADOW_PEEK') {
+      modeTimer += dt;
+      const targetWin = allWindows[light.windowId];
+      const targetHouse = houses[targetWin.houseIndex];
+
+      shadow.x += (targetWin.x - shadow.x) * Math.min(1, dt * 6);
+      shadow.lookX += (targetWin.x - shadow.lookX) * Math.min(1, dt * 9);
+      shadow.lookY += (targetWin.y - shadow.lookY) * Math.min(1, dt * 9);
+      shadow.lean *= 0.88;
+      shadow.bob *= 0.88;
+
+      // Stamp 1, 2, or 3 huge handprints sequentially onto the peeked house's windows!
+      const stampInterval = 0.52;
+      const firstStampTime = 0.55;
+      const totalStampCount = shadow.stampsToMake; // Stage 3 -> 3 handprints!
+
+      if (shadow.stampsDone < totalStampCount && modeTimer >= firstStampTime + shadow.stampsDone * stampInterval) {
+        const sIdx = shadow.stampsDone;
+        shadow.stampsDone++;
+
+        // Pick window(s) on the peeked house so handprints visibly plaster the window & adjacent windows!
+        let stampWin = targetWin;
+        if (sIdx > 0 && !targetWin.isBedroom && targetHouse.windows.length > 1) {
+          // Spread 2nd and 3rd handprints across the house's windows (or cluster on big bedroom window) so all 3 huge handprints are unmistakably clear!
+          stampWin = targetHouse.windows[(targetWin.localIndex + sIdx) % targetHouse.windows.length];
+        }
+
+        const existing = stampWin.handprints.length;
+        const spreadOffsets = stampWin.isBedroom
+          ? [ { ox: -42, oy: -18, rot: -0.22 }, { ox: 42, oy: -12, rot: 0.24 }, { ox: 0, oy: 28, rot: -0.08 }, { ox: -36, oy: 32, rot: 0.16 } ]
+          : [ { ox: 0, oy: 0, rot: -0.12 }, { ox: 10, oy: -8, rot: 0.22 }, { ox: -10, oy: 8, rot: -0.24 } ];
+        const slot = spreadOffsets[(existing + sIdx) % spreadOffsets.length];
+        const hpScale = stampWin.isBedroom ? 1.55 : 1.22;
+
+        stampWin.handprints.push({
+          ox: slot.ox,
+          oy: slot.oy,
+          rot: slot.rot,
+          scale: hpScale
+        });
+        stampWin.stampPop = 1.0;
+        targetHouse.handprintCount++;
+        targetHouse.wobble = 1.15;
+        groundBounce = 0.65;
+
+        shadow.activeStampHand = {
+          x: stampWin.x + slot.ox,
+          y: stampWin.y + slot.oy,
+          scale: hpScale * 1.08,
+          rot: slot.rot,
+          alpha: 1.0
+        };
+
+        playHandStamp(sIdx);
+        handRipples.push({ x: stampWin.x + slot.ox, y: stampWin.y + slot.oy, r: 14, alpha: 1.0 });
+        spawnSparkles(stampWin.x + slot.ox, stampWin.y + slot.oy, 14, '#bce0ff');
+      }
+
+      if (shadow.activeStampHand) {
+        shadow.activeStampHand.alpha = Math.max(0, shadow.activeStampHand.alpha - dt * 2.1);
+      }
+
+      const finishStampsTime = firstStampTime + totalStampCount * stampInterval + 0.35;
+      if (modeTimer >= finishStampsTime) {
+        shadow.happyEyes = true;
+        shadow.fadeAlpha = Math.max(0, 1 - (modeTimer - finishStampsTime) / 0.75);
+        if (Math.random() < 0.65) {
+          sparkles.push({
+            x: shadow.x + (Math.random() - 0.5) * 240,
+            y: GROUND_Y - 140 - Math.random() * 340,
+            vx: (Math.random() - 0.5) * 35,
+            vy: -50 - Math.random() * 45,
+            r: 3.2 + Math.random() * 3.2,
+            life: 0.9,
+            decay: 0.95,
+            color: '#a3ebff'
+          });
+        }
+      }
+
+      if (modeTimer >= finishStampsTime + 0.85) {
+        // Transition to Dawn & Drop a brand-new colorful hiding Futon onto the player's bed!
+        gameMode = 'DAWN_FUTON';
+        modeTimer = 0;
+        const nextStyle = futonStyles[futons.length % futonStyles.length];
+        fallingFuton = {
+          ...nextStyle,
+          yOffset: -185,
+          landed: false
+        };
+        playFutonChime();
+      }
+    } else if (gameMode === 'DAWN_FUTON') {
+      modeTimer += dt;
+      if (fallingFuton && !fallingFuton.landed) {
+        fallingFuton.yOffset += dt * 225;
+        if (fallingFuton.yOffset >= 0) {
+          fallingFuton.yOffset = 0;
+          fallingFuton.landed = true;
+          futons.push({
+            base: fallingFuton.base,
+            pat: fallingFuton.pat,
+            kind: fallingFuton.kind,
+            squash: 1.0,
+            glow: 1.0
+          });
+          fallingFuton = null;
+          kidCheerTimer = 1.6;
+          spawnSparkles(myBedroomWindow.x + 12, myBedroomWindow.y - 12, 22, '#ffe680');
+        }
+      }
+
+      if (modeTimer >= 2.2) {
+        startNextNight();
+      }
+    }
+  }
+
+  // --- Drawing Functions ---
+  function drawSkyAndStageMoon() {
+    let dawnMix = 0;
+    if (gameMode === 'DAWN_FUTON') {
+      dawnMix = Math.sin(Math.min(1, modeTimer / 2.2) * Math.PI);
+    }
+
+    const grad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    if (dawnMix > 0.01) {
+      grad.addColorStop(0, `rgb(${Math.round(14 + dawnMix * 42)}, ${Math.round(23 + dawnMix * 38)}, ${Math.round(54 + dawnMix * 58)})`);
+      grad.addColorStop(0.55, `rgb(${Math.round(26 + dawnMix * 84)}, ${Math.round(42 + dawnMix * 58)}, ${Math.round(88 + dawnMix * 66)})`);
+      grad.addColorStop(1, `rgb(${Math.round(40 + dawnMix * 124)}, ${Math.round(62 + dawnMix * 74)}, ${Math.round(112 + dawnMix * 58)})`);
+    } else {
+      grad.addColorStop(0, '#0c1530');
+      grad.addColorStop(0.55, '#192a57');
+      grad.addColorStop(1, '#294178');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(-20, -20, W + 40, GROUND_Y + 30);
+
+    // Twinkling stars in compact upper sky
+    stars.forEach(st => {
+      const tw = 0.45 + 0.55 * Math.sin(globalTime * 2.4 + st.phase);
+      ctx.fillStyle = `rgba(255, 248, 215, ${tw * (1 - dawnMix * 0.65)})`;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Moon arc across top sky with 3 visual stage stars (Stage 1: 1 star, Stage 2: 2 stars, Stage 3: 3 pulsing stars - no text/digits!)
+    const moonT = gameMode === 'DAWN_FUTON' ? 1 : nightProgress;
+    const moonX = 105 + moonT * (W - 210);
+    const moonY = 74 - Math.sin(moonT * Math.PI) * 34;
+
+    // Dotted sky track showing the 3 time stages visually
+    ctx.strokeStyle = 'rgba(180, 205, 255, 0.22)';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    for (let i = 0; i <= 24; i++) {
+      const t = i / 24;
+      const tx = 105 + t * (W - 210);
+      const ty = 74 - Math.sin(t * Math.PI) * 34;
+      if (i === 0) ctx.moveTo(tx, ty);
+      else ctx.lineTo(tx, ty);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Stage threshold nodes at 0.34 and 0.67
+    [0.34, 0.67].forEach((mT, idx) => {
+      const mx = 105 + mT * (W - 210);
+      const my = 74 - Math.sin(mT * Math.PI) * 34;
+      const passed = moonT >= mT;
+      ctx.fillStyle = passed ? '#ffe484' : 'rgba(175, 200, 255, 0.35)';
+      ctx.beginPath();
+      ctx.arc(mx, my, passed ? 6.5 : 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (idx === 1 && passed) {
+        ctx.strokeStyle = 'rgba(255, 195, 110, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(mx, my, 11 + Math.sin(globalTime * 8) * 2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    });
+
+    // Moon glow & body
+    const mGlow = ctx.createRadialGradient(moonX, moonY, 8, moonX, moonY, 68);
+    mGlow.addColorStop(0, 'rgba(255, 244, 185, 0.5)');
+    mGlow.addColorStop(1, 'rgba(255, 244, 185, 0)');
+    ctx.fillStyle = mGlow;
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, 68, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff4c2';
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(225, 198, 120, 0.35)';
+    ctx.beginPath();
+    ctx.arc(moonX - 6, moonY + 4, 5, 0, Math.PI * 2);
+    ctx.arc(moonX + 8, moonY - 5, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawBackdropHills() {
+    // High distant silhouette ridge behind the tall houses
+    ctx.fillStyle = '#142246';
+    ctx.beginPath();
+    ctx.moveTo(-20, GROUND_Y);
+    ctx.lineTo(-20, 390);
+    ctx.quadraticCurveTo(300, 330, 600, 375);
+    ctx.quadraticCurveTo(920, 420, W + 20, 355);
+    ctx.lineTo(W + 20, GROUND_Y);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawHandprintShape(x, y, scaleFactor, rotation, fillColor, strokeColor) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rotation);
+    ctx.scale(scaleFactor, scaleFactor);
+
+    ctx.fillStyle = fillColor;
+    if (strokeColor) {
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 2.4;
+    }
+
+    // Big rounded friendly palm
+    ctx.beginPath();
+    ctx.ellipse(0, 7, 16, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (strokeColor) ctx.stroke();
+
+    // 5 chubby round finger pads
+    const fingers = [
+      { x: -18, y: -4,  rx: 5.0, ry: 8.2, rot: -0.56 },
+      { x: -10, y: -15, rx: 5.0, ry: 9.4, rot: -0.24 },
+      { x: 0,   y: -18, rx: 5.2, ry: 10.0, rot: 0 },
+      { x: 10,  y: -15, rx: 5.0, ry: 9.4, rot: 0.24 },
+      { x: 18,  y: -4,  rx: 5.0, ry: 8.2, rot: 0.56 }
+    ];
+    fingers.forEach(f => {
+      ctx.save();
+      ctx.translate(f.x, f.y);
+      ctx.rotate(f.rot);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, f.rx, f.ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (strokeColor) ctx.stroke();
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
+  // Giant Rounded Shadow Puppet — ALWAYS visible from frame 1!
+  // Stage 1 & early Stage 2 (depth < 0.62): rendered right behind houses, towering above the roofs!
+  // Late Stage 2 & Stage 3 (depth >= 0.62): steps out into the street towering over the houses!
+  function drawGiantShadow(inForeground) {
+    if (shadow.fadeAlpha <= 0.01) return;
+    const isClose = shadow.depth >= 0.62 || gameMode === 'SHADOW_PEEK';
+    if (inForeground !== isClose) return;
+
+    ctx.save();
+    ctx.globalAlpha = shadow.fadeAlpha;
+
+    // Tall houses have roof peaks around y = 164..200 (height ~ 500-544px from GROUND_Y=708).
+    // Even at start (depth = 0.12), s = 0.88 -> body height = 650 * 0.88 = 572px -> top is at y ~ 115,
+    // so head, glowing round eyes, and round shoulders CLEARLY rise 70-100px above the rooftops from second 0!
+    // At depth = 1.0, s = 1.12 -> body height = 728px, towering above every roof in town!
+    const s = 0.85 + shadow.depth * 0.27;
+    const baseY = (GROUND_Y - 18) + shadow.depth * 28;
+    const stage = getStageByProgress(nightProgress);
+    const hopAmp = 12 + stage * 6;
+    const hopY = shadow.bob * hopAmp;
+    const cx = shadow.x;
+    const cy = baseY - hopY;
+
+    // Footstep shockwave halo behind/around giant
+    if (groundBounce > 0.1 && gameMode === 'NIGHT_ACTIVE') {
+      const auraR = 175 * s + groundBounce * 30;
+      const halo = ctx.createRadialGradient(cx, cy - 360 * s, 30, cx, cy - 360 * s, auraR * 1.5);
+      halo.addColorStop(0, `rgba(155, 195, 255, ${0.22 * groundBounce})`);
+      halo.addColorStop(1, 'rgba(155, 195, 255, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 360 * s, auraR * 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Dotted course line showing the shadow turning toward whichever house has the light!
+    if (gameMode === 'NIGHT_ACTIVE') {
+      const goalWin = getTargetWindow();
+      ctx.save();
+      ctx.strokeStyle = 'rgba(175, 210, 255, 0.34)';
+      ctx.lineWidth = 4.5;
+      ctx.setLineDash([10, 10]);
+      ctx.lineDashOffset = -globalTime * 42;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 480 * s);
+      ctx.quadraticCurveTo((cx + light.x) * 0.5, Math.min(cy - 520 * s, light.y - 90), light.x, light.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Ground shadow puddle
+    if (inForeground) {
+      ctx.fillStyle = 'rgba(4, 6, 15, 0.6)';
+      ctx.beginPath();
+      ctx.ellipse(cx, baseY + 6, 155 * s, 24 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.translate(cx, cy);
+    ctx.rotate(shadow.lean);
+    ctx.scale(s, s);
+
+    // Chubby rounded feet stepping alternately
+    const leftLift = shadow.stepPhase === 0 ? shadow.bob * 26 : 0;
+    const rightLift = shadow.stepPhase === 1 ? shadow.bob * 26 : 0;
+    ctx.fillStyle = '#070913';
+    ctx.strokeStyle = 'rgba(170, 205, 255, 0.32)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(-64, -12 - leftLift, 44, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(64, -12 - rightLift, 44, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Huge friendly round shadow-puppet body (640px base height -> taller than all roofs!)
+    const bodyAlpha = inForeground ? 0.90 : 0.96;
+    ctx.fillStyle = `rgba(7, 10, 20, ${bodyAlpha})`;
+    ctx.strokeStyle = 'rgba(185, 218, 255, 0.52)';
+    ctx.lineWidth = 4;
+
+    ctx.beginPath();
+    ctx.moveTo(-152, -20);
+    ctx.bezierCurveTo(-182, -220, -158, -610, 0, -636);
+    ctx.bezierCurveTo(158, -610, 182, -220, 152, -20);
+    ctx.quadraticCurveTo(0, 12, -152, -20);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Cute round shadow arms swaying as it walks
+    const armSwing = Math.sin(globalTime * (2.5 + stage * 1.8)) * (0.12 + stage * 0.06);
+    ctx.save();
+    ctx.translate(-142, -330);
+    ctx.rotate(0.24 + armSwing);
+    ctx.beginPath();
+    ctx.ellipse(0, 65, 34, 88, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(142, -330);
+    ctx.rotate(-0.24 - armSwing);
+    ctx.beginPath();
+    ctx.ellipse(0, 65, 34, 88, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Notice "!" pop marks above round head whenever player moves light to a different house!
+    if (shadow.noticeTimer > 0) {
+      const a = shadow.noticeTimer / 0.65;
+      ctx.strokeStyle = `rgba(255, 236, 140, ${a})`;
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-34, -662);
+      ctx.lineTo(-46, -686);
+      ctx.moveTo(0, -668);
+      ctx.lineTo(0, -696);
+      ctx.moveTo(34, -662);
+      ctx.lineTo(46, -686);
+      ctx.stroke();
+    }
+
+    // Friendly big round glowing eyes tracking the lit window! (Placed high at y = -525 so always visible above roofs!)
+    const lookDX = Math.max(-20, Math.min(20, (shadow.lookX - cx) * 0.045));
+    const lookDY = Math.max(-10, Math.min(16, (shadow.lookY - (cy - 525 * s)) * 0.035));
+    const eyeY = -525 + lookDY * 0.45;
+
+    if (shadow.happyEyes) {
+      // Gentle happy curved eyes (^ ^) after leaving handprints
+      ctx.strokeStyle = '#fff2ad';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      [-46, 46].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex + lookDX * 0.4, eyeY + 6, 19, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+      });
+    } else {
+      [-46, 46].forEach(ex => {
+        const gx = ex + lookDX * 0.6;
+        ctx.fillStyle = '#fff4b8';
+        ctx.shadowColor = '#ffe270';
+        ctx.shadowBlur = 16;
+        ctx.beginPath();
+        ctx.arc(gx, eyeY, 20, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        ctx.fillStyle = '#151b30';
+        ctx.beginPath();
+        ctx.arc(gx + lookDX * 0.35, eyeY + lookDY * 0.35, 8, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tiny friendly eye highlight
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(gx + lookDX * 0.35 - 3, eyeY + lookDY * 0.35 - 3, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    ctx.restore();
+
+    // Active chubby hand pressing onto window glass during SHADOW_PEEK
+    if (gameMode === 'SHADOW_PEEK' && shadow.activeStampHand && shadow.activeStampHand.alpha > 0.02) {
+      const sh = shadow.activeStampHand;
+      drawHandprintShape(
+        sh.x,
+        sh.y,
+        sh.scale,
+        sh.rot,
+        `rgba(12, 17, 34, ${sh.alpha * 0.94})`,
+        `rgba(205, 235, 255, ${sh.alpha * 0.95})`
+      );
+    }
+  }
+
+  function drawStreetGround() {
+    ctx.fillStyle = '#182340';
+    ctx.fillRect(-20, GROUND_Y, W + 40, H - GROUND_Y + 25);
+
+    ctx.fillStyle = '#273863';
+    ctx.fillRect(-20, GROUND_Y, W + 40, 18);
+
+    ctx.fillStyle = '#0f162a';
+    ctx.fillRect(-20, GROUND_Y + 34, W + 40, H - GROUND_Y);
+
+    // Street footstep shockwave rings
+    ripples.forEach(rp => {
+      ctx.strokeStyle = `rgba(175, 210, 255, ${rp.alpha * 0.55})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(rp.x, rp.y, rp.r * 1.6, rp.r * 0.28, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // Overhead power lines between tall utility poles
+    const poles = streetObjects.filter(o => o.type === 'pole');
+    if (poles.length >= 2) {
+      ctx.strokeStyle = 'rgba(14, 20, 40, 0.72)';
+      ctx.lineWidth = 1.8;
+      [256, 236].forEach(hOff => {
+        ctx.beginPath();
+        ctx.moveTo(0, GROUND_Y - hOff + 14);
+        ctx.quadraticCurveTo(poles[0].x * 0.5, GROUND_Y - hOff + 30, poles[0].x, GROUND_Y - hOff);
+        ctx.quadraticCurveTo((poles[0].x + poles[1].x) * 0.5, GROUND_Y - hOff + 42, poles[1].x, GROUND_Y - hOff);
+        ctx.quadraticCurveTo((poles[1].x + W) * 0.5, GROUND_Y - hOff + 28, W, GROUND_Y - hOff + 12);
+        ctx.stroke();
+      });
+    }
+  }
+
+  function drawMyBedroomInterior(win, isLit) {
+    const x = win.x - win.w * 0.5;
+    const y = win.y - win.h * 0.5;
+
+    ctx.save();
+    roundRectPath(x, y, win.w, win.h, 12);
+    ctx.clip();
+
+    // Warm cozy cutaway bedroom (always softly illuminated by bedside nightlight even when main orb moves away, so the bed & growing futon stack are ALWAYS clearly visible!)
+    ctx.fillStyle = isLit ? '#ffe396' : '#4a3d66';
+    ctx.fillRect(x, y, win.w, win.h);
+    ctx.fillStyle = isLit ? '#d99a50' : '#33284a';
+    ctx.fillRect(x, y + win.h - 26, win.w, 26);
+
+    // Cute framed star picture on back bedroom wall
+    ctx.fillStyle = isLit ? '#e6b165' : '#382f54';
+    roundRectPath(x + 14, y + 14, 30, 24, 4);
+    ctx.fill();
+    ctx.fillStyle = isLit ? '#fff6c4' : '#857bb0';
+    ctx.beginPath();
+    ctx.arc(x + 29, y + 26, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sturdy wooden bed at bottom of the tall 168x168 bedroom window
+    const bedX = win.x - 66;
+    const bedY = y + win.h - 26;
+    const bedW = 132;
+
+    ctx.fillStyle = '#7d4b2b';
+    ctx.fillRect(bedX, bedY - 14, bedW, 12);
+    roundRectPath(bedX - 6, bedY - 38, 10, 38, 4); // headboard
+    ctx.fill();
+    roundRectPath(bedX + bedW - 4, bedY - 24, 9, 24, 3); // footboard
+    ctx.fill();
+
+    // Fluffy pillow
+    ctx.fillStyle = '#fff6e6';
+    roundRectPath(bedX + 7, bedY - 25, 32, 13, 6);
+    ctx.fill();
+
+    const shadowTargetingMe = (!light.dragging && allWindows[light.windowId].houseIndex === MY_HOUSE_INDEX && (shadow.depth > 0.6 || gameMode === 'SHADOW_PEEK'));
+    const stackCount = futons.length;
+    const stepH = Math.min(13.5, 105 / Math.max(1, stackCount));
+
+    // Kid in bed (peeks out happily unless hiding under the tall futon stack!)
+    if (!shadowTargetingMe) {
+      const headX = bedX + 23;
+      const bounce = kidCheerTimer > 0 ? Math.abs(Math.sin(globalTime * 13)) * 7 : 0;
+      const headY = bedY - 28 - bounce;
+
+      ctx.fillStyle = '#ffd7ba';
+      ctx.beginPath();
+      ctx.arc(headX, headY, 13, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Star nightcap
+      ctx.fillStyle = '#688cf2';
+      ctx.beginPath();
+      ctx.moveTo(headX - 12, headY - 4);
+      ctx.quadraticCurveTo(headX - 2, headY - 25, headX + 14, headY - 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff5cf';
+      ctx.beginPath();
+      ctx.arc(headX + 14, headY - 8, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Eyes
+      ctx.fillStyle = '#2b2036';
+      if (kidCheerTimer > 0) {
+        ctx.strokeStyle = '#2b2036';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(headX + 3, headY - 1, 4, Math.PI, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(headX + 4, headY - 1, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Stacked colorful hiding Futons (clearly visible layer by layer, growing up toward bedroom ceiling!)
+    const futonW = shadowTargetingMe ? 118 : 92;
+    const futonX = shadowTargetingMe ? (bedX + 6) : (bedX + 30);
+    const shiver = shadowTargetingMe ? Math.sin(globalTime * 36) * 2.2 : 0;
+
+    futons.forEach((f, idx) => {
+      const fy = bedY - 27 - idx * stepH + f.squash * 5;
+      const fh = 15.5 - f.squash * 3;
+      const fx = futonX + shiver + ((idx % 2 === 0) ? -1.5 : 1.5);
+
+      ctx.save();
+      roundRectPath(fx, fy, futonW, fh, 7);
+      ctx.fillStyle = f.base;
+      ctx.fill();
+      ctx.clip();
+
+      ctx.fillStyle = f.pat;
+      if (f.kind === 'dots') {
+        for (let px = 10; px < futonW; px += 16) {
+          ctx.beginPath();
+          ctx.arc(fx + px, fy + fh * 0.5, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (f.kind === 'stripes') {
+        for (let px = 8; px < futonW; px += 14) {
+          ctx.fillRect(fx + px, fy, 5, fh);
+        }
+      } else if (f.kind === 'stars') {
+        for (let px = 12; px < futonW; px += 18) {
+          ctx.beginPath();
+          ctx.arc(fx + px, fy + fh * 0.5, 3.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.strokeStyle = f.pat;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        for (let px = 0; px <= futonW; px += 12) {
+          ctx.lineTo(fx + px, fy + fh * 0.5 + (px % 24 === 0 ? -2.8 : 2.8));
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = f.glow > 0.1 ? `rgba(255, 250, 180, ${0.4 + f.glow * 0.6})` : 'rgba(30, 18, 42, 0.38)';
+      ctx.lineWidth = f.glow > 0.1 ? 2.5 : 1.3;
+      roundRectPath(fx, fy, futonW, fh, 7);
+      ctx.stroke();
+    });
+
+    // Newly earned futon floating down onto the bed stack at dawn!
+    if (fallingFuton) {
+      const topY = bedY - 27 - stackCount * stepH + fallingFuton.yOffset;
+      roundRectPath(bedX + 30, topY, 92, 16, 7);
+      ctx.fillStyle = fallingFuton.base;
+      ctx.fill();
+      ctx.strokeStyle = '#fff8cf';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawHousesAndWindows() {
+    const hoverTargetWin = light.dragging ? findNearestWindow(light.x, light.y) : null;
+    const suggestedWins = (!light.dragging && !light.flying && gameMode === 'NIGHT_ACTIVE')
+      ? getSuggestedTransferWindows()
+      : [];
+
+    houses.forEach(house => {
+      ctx.save();
+      const wobAngle = Math.sin(globalTime * 28 + house.index) * 0.026 * house.wobble;
+      const squashY = 1 + Math.sin(globalTime * 24) * 0.018 * house.wobble;
+      ctx.translate(house.x, house.y);
+      ctx.rotate(wobAngle);
+      ctx.scale(2 - squashY, squashY);
+      ctx.translate(-house.x, -house.y);
+
+      const left = house.x - house.w * 0.5;
+      const top = house.y - house.h;
+
+      // Tall chimney
+      ctx.fillStyle = house.roof;
+      ctx.fillRect(house.x + house.w * 0.22, top - house.roofH * 0.68, 26, house.roofH * 0.75);
+
+      // Tall 3-story house body
+      ctx.fillStyle = house.wall;
+      roundRectPath(left, top, house.w, house.h, 8);
+      ctx.fill();
+      ctx.strokeStyle = house.trim;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      // Subtle floor trim bands to give handsome 3-story architectural scale
+      ctx.fillStyle = 'rgba(15, 22, 44, 0.22)';
+      ctx.fillRect(left + 6, house.y - 176, house.w - 12, 5);
+      ctx.fillRect(left + 6, house.y - 294, house.w - 12, 5);
+
+      // Tall pitched roof
+      ctx.fillStyle = house.roof;
+      ctx.beginPath();
+      if (house.roofType === 'gable' || house.roofType === 'steep') {
+        ctx.moveTo(left - 16, top + 8);
+        ctx.lineTo(house.x, top - house.roofH);
+        ctx.lineTo(left + house.w + 16, top + 8);
+      } else {
+        ctx.moveTo(left - 15, top + 8);
+        ctx.lineTo(left + 28, top - house.roofH);
+        ctx.lineTo(left + house.w - 28, top - house.roofH);
+        ctx.lineTo(left + house.w + 15, top + 8);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = house.trim;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      // Star crest on My House gable so player always recognizes their own home
+      if (house.isMyHouse) {
+        ctx.fillStyle = '#ffe066';
+        ctx.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const r = i % 2 === 0 ? 16 : 7.5;
+          const a = (i * Math.PI) / 5 - Math.PI * 0.5;
+          const sx = house.x + Math.cos(a) * r;
+          const sy = top - house.roofH * 0.45 + Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // Neighbor front door on ground floor
+        const doorX = house.index % 2 === 0 ? house.x + 22 : house.x - 52;
+        ctx.fillStyle = house.roof;
+        roundRectPath(doorX, house.y - 68, 32, 68, 6);
+        ctx.fill();
+        ctx.strokeStyle = house.trim;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#e0be6c';
+        ctx.beginPath();
+        ctx.arc(doorX + 24, house.y - 32, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Draw all windows on this house
+      house.windows.forEach(win => {
+        const isLit = (!light.dragging && !light.flying && light.windowId === win.id);
+        const wx = win.x - win.w * 0.5;
+        const wy = win.y - win.h * 0.5;
+        const cornerR = win.isBedroom ? 12 : (win.roundTop ? 26 : 8);
+
+        if (win.isBedroom) {
+          drawMyBedroomInterior(win, isLit);
+        } else {
+          ctx.save();
+          roundRectPath(wx, wy, win.w, win.h, cornerR);
+          if (isLit) {
+            const wGrad = ctx.createRadialGradient(win.x, win.y, 5, win.x, win.y, win.w);
+            wGrad.addColorStop(0, '#fff9c7');
+            wGrad.addColorStop(0.55, '#ffd05b');
+            wGrad.addColorStop(1, '#f08b2e');
+            ctx.fillStyle = wGrad;
+          } else {
+            // Subtle moonlit glass reflection so dark windows & handprints stand out clearly
+            ctx.fillStyle = '#1c2847';
+          }
+          ctx.fill();
+          ctx.clip();
+
+          // Frantic neighbor silhouette waving arms to push the light back!
+          if (isLit && !house.isMyHouse && house.panicProgress > 0.04) {
+            const wave = Math.sin(globalTime * 28) * 10;
+            ctx.fillStyle = 'rgba(42, 24, 16, 0.78)';
+            ctx.beginPath();
+            ctx.arc(win.x, win.y + 4, 11, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillRect(win.x - 9, win.y + 15, 18, 24);
+            ctx.strokeStyle = 'rgba(42, 24, 16, 0.82)';
+            ctx.lineWidth = 4.5;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(win.x - 8, win.y + 19);
+            ctx.lineTo(win.x - 20, win.y + 4 + wave);
+            ctx.moveTo(win.x + 8, win.y + 19);
+            ctx.lineTo(win.x + 20, win.y + 4 - wave);
+            ctx.stroke();
+          } else if (!isLit && !house.isMyHouse && house.handprintCount > 0) {
+            // Nervous curtains/shutters partially closed on houses that accumulated handprints
+            const shutH = Math.min(win.h * 0.45, 10 + house.handprintCount * 6);
+            ctx.fillStyle = '#293a61';
+            ctx.fillRect(wx, wy, win.w, shutH);
+          }
+
+          // Window mullions
+          ctx.strokeStyle = 'rgba(20, 30, 56, 0.5)';
+          ctx.lineWidth = 2.8;
+          ctx.beginPath();
+          ctx.moveTo(win.x, wy);
+          ctx.lineTo(win.x, wy + win.h);
+          ctx.moveTo(wx, win.y);
+          ctx.lineTo(wx + win.w, win.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw accumulated Giant Handprints with high-contrast frosty glowing outline so they're unmistakable on both dark & lit windows!
+        if (win.handprints.length > 0) {
+          ctx.save();
+          roundRectPath(wx, wy, win.w, win.h, cornerR);
+          ctx.clip();
+          const popBoost = 1 + win.stampPop * 0.25;
+          win.handprints.forEach((hp) => {
+            const fillCol = isLit
+              ? 'rgba(18, 24, 48, 0.84)'
+              : 'rgba(165, 212, 255, 0.72)';
+            const rimCol = isLit
+              ? 'rgba(255, 245, 190, 0.85)'
+              : 'rgba(230, 248, 255, 0.92)';
+            drawHandprintShape(
+              win.x + hp.ox,
+              win.y + hp.oy,
+              hp.scale * popBoost,
+              hp.rot,
+              fillCol,
+              rimCol
+            );
+          });
+          ctx.restore();
+        }
+
+        // Window frame
+        ctx.strokeStyle = isLit ? '#ffe885' : house.trim;
+        ctx.lineWidth = win.isBedroom ? 4.5 : 3.2;
+        roundRectPath(wx, wy, win.w, win.h, cornerR);
+        ctx.stroke();
+
+        // Warm outer glow when lit
+        if (isLit) {
+          const glowR = win.isBedroom ? 125 : 88;
+          const aura = ctx.createRadialGradient(win.x, win.y, 10, win.x, win.y, glowR);
+          aura.addColorStop(0, 'rgba(255, 224, 115, 0.45)');
+          aura.addColorStop(1, 'rgba(255, 180, 60, 0)');
+          ctx.fillStyle = aura;
+          ctx.beginPath();
+          ctx.arc(win.x, win.y, glowR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Glowing target ring on candidate windows (while idle or while dragging!)
+        const isSuggested = suggestedWins.some(sw => sw.id === win.id);
+        const isHovered = hoverTargetWin && hoverTargetWin.id === win.id;
+        const showRing = isHovered || (light.dragging && win.id !== light.windowId) || isSuggested;
+
+        if (showRing) {
+          const pulse = 0.55 + 0.45 * Math.sin(globalTime * 5 + win.id);
+          ctx.save();
+          if (isHovered) {
+            ctx.strokeStyle = '#fff099';
+            ctx.lineWidth = 5;
+            ctx.shadowColor = '#ffd966';
+            ctx.shadowBlur = 14;
+            roundRectPath(wx - 8, wy - 8, win.w + 16, win.h + 16, cornerR + 5);
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = `rgba(255, 232, 140, ${light.dragging ? 0.48 * pulse : 0.62 * pulse})`;
+            ctx.lineWidth = 3;
+            ctx.setLineDash([7, 6]);
+            roundRectPath(wx - 6, wy - 6, win.w + 12, win.h + 12, cornerR + 4);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+          ctx.restore();
+        }
+      });
+
+      ctx.restore();
+    });
+  }
+
+  // Glowing Rings & Animated Dotted Lines clearly showing that the light can be dragged to other windows!
+  function drawTransferRingsAndDottedGuides() {
+    if (gameMode !== 'NIGHT_ACTIVE') return;
+
+    if (light.dragging) {
+      const targetWin = findNearestWindow(light.x, light.y);
+      const originWin = allWindows[light.windowId];
+
+      // Dotted trail from original window to dragged light, and bright magnetic dotted line into target window!
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 236, 150, 0.5)';
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(originWin.x, originWin.y);
+      ctx.lineTo(light.x, light.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fff099';
+      ctx.lineWidth = 5;
+      ctx.setLineDash([10, 8]);
+      ctx.lineDashOffset = -globalTime * 60;
+      ctx.beginPath();
+      ctx.moveTo(light.x, light.y);
+      ctx.lineTo(targetWin.x, targetWin.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Glowing target circle on destination window
+      const rPulse = 24 + Math.sin(globalTime * 9) * 5;
+      ctx.strokeStyle = '#fff3ad';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(targetWin.x, targetWin.y, rPulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    } else if (!light.flying) {
+      // Idle / Active transfer invitation: pulsing glowing rings around the light + flowing dotted arcs to neighbor windows!
+      const suggested = getSuggestedTransferWindows();
+      const guideAlpha = hasDraggedEver ? 0.58 : 0.88;
+
+      suggested.forEach((destWin, idx) => {
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 235, 145, ${guideAlpha * (idx === 0 ? 1 : 0.72)})`;
+        ctx.lineWidth = idx === 0 ? 4 : 3;
+        ctx.setLineDash([9, 9]);
+        ctx.lineDashOffset = -globalTime * 48;
+
+        const midX = (light.x + destWin.x) * 0.5;
+        const midY = Math.min(light.y, destWin.y) - 48 - idx * 14;
+
+        ctx.beginPath();
+        ctx.moveTo(light.x, light.y);
+        ctx.quadraticCurveTo(midX, midY, destWin.x, destWin.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Glowing landing ring at the end of each dotted arc
+        const ringR = 16 + Math.sin(globalTime * 5 + idx * 1.7) * 4;
+        ctx.strokeStyle = `rgba(255, 238, 155, ${guideAlpha})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(destWin.x, destWin.y, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      // Before first drag, also animate a gentle picture-only hand sliding along the primary dotted arc
+      if (!hasDraggedEver && suggested[0]) {
+        const destWin = suggested[0];
+        const t = (globalTime * 0.72) % 1;
+        const ease = t < 0.72 ? (t / 0.72) : 1;
+        const midX = (light.x + destWin.x) * 0.5;
+        const midY = Math.min(light.y, destWin.y) - 48;
+        const omt = 1 - ease;
+        const hx = omt * omt * light.x + 2 * omt * ease * midX + ease * ease * destWin.x;
+        const hy = omt * omt * light.y + 2 * omt * ease * midY + ease * ease * destWin.y;
+        const a = t < 0.12 ? (t / 0.12) : (t > 0.8 ? (1 - (t - 0.8) / 0.2) : 1);
+
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, a * 0.92);
+        ctx.translate(hx + 8, hy + 18);
+        ctx.rotate(-0.32);
+        ctx.fillStyle = '#fff8ea';
+        ctx.strokeStyle = '#223052';
+        ctx.lineWidth = 3;
+        roundRectPath(-7, -24, 14, 28, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(4, 6, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawStreetObjects() {
+    const hop = groundBounce * 5;
+
+    streetObjects.forEach((obj, idx) => {
+      ctx.save();
+      if (obj.type === 'pole') {
+        ctx.fillStyle = '#1b243d';
+        ctx.fillRect(obj.x - 4.5, obj.y - 268, 9, 268);
+        ctx.fillRect(obj.x - 22, obj.y - 256, 44, 6);
+        ctx.fillRect(obj.x - 17, obj.y - 236, 34, 5);
+      } else if (obj.type === 'fence') {
+        ctx.fillStyle = '#2b3c63';
+        const posts = 3;
+        const step = obj.w / posts;
+        ctx.fillRect(obj.x - obj.w * 0.5, obj.y - 26, obj.w, 4.5);
+        ctx.fillRect(obj.x - obj.w * 0.5, obj.y - 13, obj.w, 4.5);
+        for (let i = 0; i <= posts; i++) {
+          const px = obj.x - obj.w * 0.5 + i * step - 2.5;
+          ctx.fillRect(px, obj.y - 34, 5, 34);
+        }
+      } else if (obj.type === 'tree') {
+        const sway = Math.sin(globalTime * 1.9 + idx) * 2.8 + groundBounce * (idx % 2 === 0 ? 4 : -4);
+        ctx.translate(obj.x, obj.y);
+        ctx.scale(obj.s, obj.s);
+        ctx.fillStyle = '#241c30';
+        ctx.fillRect(-7, -56, 14, 56);
+        ctx.fillStyle = obj.hue;
+        ctx.beginPath();
+        ctx.arc(sway, -92 - hop * 0.5, 36, 0, Math.PI * 2);
+        ctx.arc(-20 + sway, -70 - hop * 0.4, 26, 0, Math.PI * 2);
+        ctx.arc(20 + sway, -70 - hop * 0.4, 26, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (obj.type === 'lamp') {
+        ctx.fillStyle = '#222f4f';
+        ctx.fillRect(obj.x - 3.5, obj.y - 122, 7, 122);
+        ctx.beginPath();
+        ctx.moveTo(obj.x - 11, obj.y - 122);
+        ctx.lineTo(obj.x + 11, obj.y - 122);
+        ctx.lineTo(obj.x + 8, obj.y - 138);
+        ctx.lineTo(obj.x - 8, obj.y - 138);
+        ctx.closePath();
+        ctx.fill();
+
+        const flick = 0.55 + Math.sin(globalTime * 3.2 + idx) * 0.08;
+        ctx.fillStyle = `rgba(255, 220, 145, ${flick})`;
+        ctx.beginPath();
+        ctx.arc(obj.x, obj.y - 130, 5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (obj.type === 'mailbox') {
+        ctx.fillStyle = '#253252';
+        ctx.fillRect(obj.x - 3, obj.y - 28, 6, 28);
+        ctx.fillStyle = obj.color;
+        roundRectPath(obj.x - 11, obj.y - 44 - hop * 0.6, 22, 18, 8);
+        ctx.fill();
+        ctx.fillStyle = '#141c30';
+        ctx.fillRect(obj.x - 6, obj.y - 38 - hop * 0.6, 12, 3.5);
+      } else if (obj.type === 'bush') {
+        ctx.translate(obj.x, obj.y);
+        ctx.scale(obj.s, obj.s);
+        ctx.fillStyle = '#1d3f47';
+        ctx.beginPath();
+        ctx.arc(0, -14, 18, 0, Math.PI * 2);
+        ctx.arc(-14, -9, 13, 0, Math.PI * 2);
+        ctx.arc(14, -9, 13, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (obj.type === 'cat') {
+        ctx.fillStyle = '#2f3e66';
+        roundRectPath(obj.x - 20, obj.y - 18, 40, 18, 5);
+        ctx.fill();
+        ctx.fillStyle = '#121626';
+        ctx.beginPath();
+        ctx.ellipse(obj.x - 2, obj.y - 23 - hop * 0.7, 12, 7.5, 0, 0, Math.PI * 2);
+        ctx.arc(obj.x + 9, obj.y - 25 - hop * 0.9, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        const earLift = groundBounce * 5;
+        ctx.beginPath();
+        ctx.moveTo(obj.x + 5, obj.y - 29 - hop * 0.9);
+        ctx.lineTo(obj.x + 7, obj.y - 37 - earLift);
+        ctx.lineTo(obj.x + 10, obj.y - 30 - hop * 0.9);
+        ctx.moveTo(obj.x + 10, obj.y - 30 - hop * 0.9);
+        ctx.lineTo(obj.x + 14, obj.y - 37 - earLift);
+        ctx.lineTo(obj.x + 14, obj.y - 28 - hop * 0.9);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawDraggableLightOrbAndEffects() {
+    // Sweat drops flying off panicking neighbor houses
+    sweatDrops.forEach(sw => {
+      ctx.save();
+      ctx.fillStyle = `rgba(150, 225, 255, ${sw.life})`;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, 5, 0, Math.PI * 2);
+      ctx.moveTo(sw.x - 4.8, sw.y - 1);
+      ctx.lineTo(sw.x, sw.y - 11);
+      ctx.lineTo(sw.x + 4.8, sw.y - 1);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Handprint stamp shockwaves
+    handRipples.forEach(hr => {
+      ctx.strokeStyle = `rgba(205, 235, 255, ${hr.alpha})`;
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(hr.x, hr.y, hr.r, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+
+    // Sparkles
+    sparkles.forEach(sp => {
+      ctx.save();
+      ctx.fillStyle = sp.color;
+      ctx.globalAlpha = Math.max(0, sp.life);
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Draggable Light Orb with clear double glowing rings!
+    if (gameMode === 'NIGHT_ACTIVE') {
+      const pulseWave = Math.sin(light.pulse);
+      const orbR = (light.dragging ? 34 : 26) + pulseWave * 2.5;
+
+      // Soft warm glow
+      const g = ctx.createRadialGradient(light.x, light.y, 5, light.x, light.y, orbR * 2.6);
+      g.addColorStop(0, 'rgba(255, 252, 205, 0.96)');
+      g.addColorStop(0.42, 'rgba(255, 210, 88, 0.72)');
+      g.addColorStop(1, 'rgba(255, 165, 40, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(light.x, light.y, orbR * 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Core warm orb
+      ctx.fillStyle = '#fff9d6';
+      ctx.beginPath();
+      ctx.arc(light.x, light.y, orbR * 0.74, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Inner solid glowing ring
+      ctx.strokeStyle = '#ffe885';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(light.x, light.y, orbR + 5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Outer expanding/pulsing glowing ring signaling "Grab & drag me!"
+      const outerR = orbR + 15 + ((globalTime * 26) % 18);
+      const outerAlpha = 1 - (((globalTime * 26) % 18) / 18);
+      ctx.strokeStyle = `rgba(255, 238, 150, ${outerAlpha * 0.85})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(light.x, light.y, outerR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // --- Main Render Loop ---
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.max(0, Math.min(0.05, (now - lastTime) / 1000));
+    lastTime = now;
+
+    update(dt);
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    ctx.translate(screenShakeX, screenShakeY);
+
+    drawSkyAndStageMoon();
+    drawBackdropHills();
+    drawGiantShadow(false); // Giant round shadow looming tall behind the roofs right from start!
+    drawStreetGround();
+    drawHousesAndWindows();
+    drawStreetObjects();
+    drawGiantShadow(true);  // Giant shadow stepping out in front of houses & pressing handprints!
+    drawTransferRingsAndDottedGuides();
+    drawDraggableLightOrbAndEffects();
+
+    ctx.restore();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
