@@ -1,0 +1,2812 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>さっきのわたしが邪魔</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1a1226;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #gameCanvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 14px 44px rgba(0, 0, 0, 0.52);
+    border-radius: 12px;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1280;
+  const H = 860;
+  const TOP_BAR_H = 54;
+  const ARENA = { left: 44, top: 76, right: 1236, bottom: 836 };
+  const MAX_CLONES = 16;
+  const MAX_PEARLS = 340;
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const bgCanvas = document.createElement('canvas');
+  bgCanvas.width = W;
+  bgCanvas.height = H;
+  const bgCtx = bgCanvas.getContext('2d');
+
+  let viewScale = 1;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    viewScale = Math.min(vw / W, vh / H);
+    canvas.style.width = Math.floor(W * viewScale) + 'px';
+    canvas.style.height = Math.floor(H * viewScale) + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+  resize();
+
+  // --- Deterministic PRNG for procedural hall textures ---
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const decorRng = mulberry32(20261218);
+
+  // --- Web Audio Synthesizer (Zero External Files) ---
+  const Sound = {
+    ctx: null,
+    muted: false,
+    bgmTimer: 0,
+    stepIdx: 0,
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+    tone(freq, dur, type = 'sine', vol = 0.08, delay = 0, slideTo = null) {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), now + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    },
+    playDeliver() {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((n, i) => {
+        this.tone(n, 0.36, 'triangle', 0.11, i * 0.068);
+        this.tone(n * 2, 0.24, 'sine', 0.04, i * 0.068 + 0.02);
+      });
+    },
+    playCloneSpawn() {
+      const notes = [659.25, 880.0, 1174.66, 1567.98];
+      notes.forEach((n, i) => this.tone(n, 0.18, 'sine', 0.075, i * 0.045));
+    },
+    playBump(isChain) {
+      this.tone(230, 0.19, 'triangle', 0.14, 0, 105);
+      if (isChain) {
+        this.tone(380, 0.24, 'triangle', 0.14, 0.04, 720);
+        this.tone(1174.66, 0.26, 'sine', 0.095, 0.07);
+      }
+      const count = isChain ? 9 : 6;
+      for (let i = 0; i < count; i++) {
+        const pf = 1650 + ((i * 317) % 1500);
+        this.tone(pf, 0.09, 'sine', 0.048, 0.03 + i * 0.03);
+      }
+    },
+    playSlip() {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(500, now);
+      osc.frequency.exponentialRampToValueAtTime(1440, now + 0.15);
+      osc.frequency.exponentialRampToValueAtTime(640, now + 0.36);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.115, now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.4);
+    },
+    playStageUp() {
+      const chord = [523.25, 659.25, 783.99, 987.77, 1046.5, 1318.5, 1567.98];
+      chord.forEach((n, i) => this.tone(n, 0.45, 'triangle', 0.09, i * 0.055));
+    },
+    playStep() {
+      this.tone(410 + (this.stepIdx % 5) * 18, 0.045, 'sine', 0.018);
+    },
+    tickBGM(stage) {
+      if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+      const interval = stage === 1 ? 24 : stage === 2 ? 18 : 13;
+      this.bgmTimer++;
+      if (this.bgmTimer < interval) return;
+      this.bgmTimer = 0;
+
+      const melody1 = [523.25, 659.25, 783.99, 659.25, 587.33, 698.46, 783.99, 659.25];
+      const melody2 = [523.25, 659.25, 783.99, 1046.5, 880.0, 783.99, 698.46, 587.33];
+      const melody3 = [659.25, 783.99, 1046.5, 987.77, 880.0, 1046.5, 1174.66, 1318.5];
+      const bass = [261.63, 261.63, 220.0, 220.0, 174.61, 196.0, 261.63, 196.0];
+
+      const idx = this.stepIdx % 8;
+      this.stepIdx++;
+      const mel = stage === 1 ? melody1[idx] : stage === 2 ? melody2[idx] : melody3[idx];
+      this.tone(mel, 0.22, 'sine', stage === 3 ? 0.032 : 0.025);
+      if (stage >= 2 && idx % 2 === 0) {
+        this.tone(bass[idx], 0.26, 'triangle', 0.028);
+      }
+      if (stage === 3) {
+        this.tone(mel * 1.5, 0.12, 'sine', 0.016, 0.06);
+      }
+    }
+  };
+
+  const GEM_COLORS = [
+    { main: '#ff3b8b', light: '#ffc2dc', dark: '#be185d', rim: '#ffd700' },
+    { main: '#0ea5e9', light: '#bae6fd', dark: '#0369a1', rim: '#ffd700' },
+    { main: '#10b981', light: '#a7f3d0', dark: '#047857', rim: '#ffd700' },
+    { main: '#a855f7', light: '#e9d5ff', dark: '#6b21a8', rim: '#ffd700' },
+    { main: '#f43f5e', light: '#fecdd3', dark: '#9f1239', rim: '#ffd700' },
+    { main: '#eab308', light: '#fef08a', dark: '#a16207', rim: '#fff3b0' },
+    { main: '#14b8a6', light: '#99f6e4', dark: '#0f766e', rim: '#ffd700' },
+    { main: '#f97316', light: '#fed7aa', dark: '#c2410c', rim: '#ffd700' },
+    { main: '#3b82f6', light: '#dbeafe', dark: '#1d4ed8', rim: '#ffd700' },
+    { main: '#ec4899', light: '#fbcfe8', dark: '#9d174d', rim: '#ffd700' }
+  ];
+
+  // --- 24 3D Banquet Hall Tables, Cake Stands, Floral Pillars & Ceremony Props (>= 20 requirement) ---
+  const DECORATIONS = [
+    // 8 3D Banquet Tables with Draped Cloth, Chairs, Floral Bouquets & Mini Cakes
+    { x: 340, y: 270, r: 42, type: 'banquetTable', cloth: '#fff1f5', trim: '#f472b6', flower: '#fb7185' },
+    { x: 640, y: 238, r: 42, type: 'banquetTable', cloth: '#f0f9ff', trim: '#60a5fa', flower: '#f472b6' },
+    { x: 940, y: 270, r: 42, type: 'banquetTable', cloth: '#faf5ff', trim: '#c084fc', flower: '#fb7185' },
+    { x: 252, y: 468, r: 42, type: 'banquetTable', cloth: '#fefce8', trim: '#facc15', flower: '#f43f5e' },
+    { x: 1028, y: 468, r: 42, type: 'banquetTable', cloth: '#ecfdf5', trim: '#34d399', flower: '#f472b6' },
+    { x: 340, y: 662, r: 42, type: 'banquetTable', cloth: '#fff1f5', trim: '#fb7185', flower: '#c084fc' },
+    { x: 640, y: 694, r: 42, type: 'banquetTable', cloth: '#fff7ed', trim: '#fb923c', flower: '#f43f5e' },
+    { x: 940, y: 662, r: 42, type: 'banquetTable', cloth: '#eef2ff', trim: '#818cf8', flower: '#fb7185' },
+
+    // 2 Grand Centerpiece Pedestal Tables (Tall 3-Tier Wedding Cake & Crystal Champagne Tower)
+    { x: 492, y: 468, r: 44, type: 'grandCake' },
+    { x: 788, y: 468, r: 44, type: 'champagneTower' },
+
+    // 6 3D Fluted Marble Columns with Cascading Rose Pedestals
+    { x: 170, y: 205, r: 22, type: 'floralColumn', flower: '#fb7185' },
+    { x: 1110, y: 205, r: 22, type: 'floralColumn', flower: '#fb7185' },
+    { x: 170, y: 730, r: 22, type: 'floralColumn', flower: '#fb7185' },
+    { x: 1110, y: 730, r: 22, type: 'floralColumn', flower: '#fb7185' },
+    { x: 486, y: 150, r: 22, type: 'floralColumn', flower: '#f472b6' },
+    { x: 794, y: 782, r: 22, type: 'floralColumn', flower: '#f472b6' },
+
+    // 4 Golden Candelabra & Rose Urn Stands
+    { x: 86, y: 132, r: 24, type: 'candelabra' },
+    { x: 1194, y: 132, r: 24, type: 'candelabra' },
+    { x: 86, y: 792, r: 24, type: 'candelabra' },
+    { x: 1194, y: 792, r: 24, type: 'candelabra' },
+
+    // 4 Luxury Wedding Hall Props (Grand White Piano, Golden Harp, Stacked Ribbon Gifts, Floral Arch Stand)
+    { x: 794, y: 150, r: 28, type: 'grandPiano' },
+    { x: 486, y: 782, r: 26, type: 'goldenHarp' },
+    { x: 235, y: 134, r: 25, type: 'giftTable' },
+    { x: 1045, y: 790, r: 25, type: 'flowerStand' }
+  ];
+
+  // --- 18 Compact Wedding Guests (Visibly smaller background scale so 2x Girl & 2x Bride stand out unmistakably!) ---
+  const GUESTS = [];
+  (function initGuests() {
+    const outfits = ['#6366f1', '#ec4899', '#14b8a6', '#f59e0b', '#8b5cf6', '#ef4444', '#3b82f6', '#10b981'];
+    const hairs = ['#451a03', '#78350f', '#1e293b', '#92400e', '#b45309', '#57534e'];
+    const skins = ['#fde2c8', '#fbd3b0', '#f3c19d', '#eab38f'];
+    const seatAngles = [
+      [-2.25, -0.85], [-2.2, -0.9], [-2.25, -0.85], [-1.95, 1.95],
+      [-1.18, 1.18], [0.85, 2.25], [0.9, 2.2], [0.85, 2.25]
+    ];
+
+    for (let i = 0; i < 8; i++) {
+      const t = DECORATIONS[i];
+      for (let j = 0; j < 2; j++) {
+        const ang = seatAngles[i][j];
+        const idx = i * 2 + j;
+        GUESTS.push({
+          x: t.x + Math.cos(ang) * (t.r + 17),
+          y: t.y + Math.sin(ang) * (t.r + 13),
+          outfit: outfits[idx % outfits.length],
+          hair: hairs[idx % hairs.length],
+          skin: skins[idx % skins.length],
+          isDress: idx % 2 === 1,
+          phase: idx * 0.75,
+          surpriseTimer: 0,
+          cheerTimer: 0
+        });
+      }
+    }
+    // Pianist & Harpist
+    GUESTS.push({
+      x: 794, y: 118, outfit: '#1e293b', hair: '#451a03', skin: '#fde2c8',
+      isDress: false, phase: 1.2, surpriseTimer: 0, cheerTimer: 0
+    });
+    GUESTS.push({
+      x: 486, y: 812, outfit: '#f472b6', hair: '#92400e', skin: '#fbd3b0',
+      isDress: true, phase: 2.5, surpriseTimer: 0, cheerTimer: 0
+    });
+  })();
+
+  // --- 12 Hall Doorway Spots & Opposite Delivery Route Pairs ---
+  const SPOTS = [
+    { x: 114, y: 468 },  // 0: Left Aisle
+    { x: 1166, y: 468 }, // 1: Right Aisle
+    { x: 640, y: 142 },  // 2: Top Altar Arch
+    { x: 640, y: 782 },  // 3: Bottom Entrance
+    { x: 350, y: 148 },  // 4: Upper-Left
+    { x: 930, y: 774 },  // 5: Lower-Right
+    { x: 350, y: 774 },  // 6: Lower-Left
+    { x: 930, y: 148 },  // 7: Upper-Right
+    { x: 116, y: 332 },  // 8: Left-Upper
+    { x: 1164, y: 604 }, // 9: Right-Lower
+    { x: 116, y: 604 },  // 10: Left-Lower
+    { x: 1164, y: 332 }  // 11: Right-Upper
+  ];
+
+  const ROUTE_PAIRS = [
+    [0, 1], [3, 2], [4, 5], [6, 7],
+    [11, 10], [8, 9], [1, 0], [2, 3],
+    [5, 4], [7, 6], [10, 11], [9, 8],
+    [0, 5], [6, 2], [4, 1], [3, 7]
+  ];
+
+  // --- Build Grand Wedding Banquet Hall Static Background ---
+  function buildStaticBackground() {
+    bgCtx.fillStyle = '#241834';
+    bgCtx.fillRect(0, 0, W, H);
+
+    // Slim Top Header Bar (54px height)
+    const topGrad = bgCtx.createLinearGradient(0, 0, 0, TOP_BAR_H);
+    topGrad.addColorStop(0, '#3a1834');
+    topGrad.addColorStop(1, '#261024');
+    bgCtx.fillStyle = topGrad;
+    bgCtx.fillRect(0, 0, W, TOP_BAR_H);
+
+    bgCtx.strokeStyle = '#eab308';
+    bgCtx.lineWidth = 2;
+    bgCtx.beginPath();
+    bgCtx.moveTo(0, TOP_BAR_H);
+    bgCtx.lineTo(W, TOP_BAR_H);
+    bgCtx.stroke();
+
+    // Wedding Hall Upper Wainscoting / Stained-Glass Arch Wall Strip (y: 55..76)
+    const wallGrad = bgCtx.createLinearGradient(0, TOP_BAR_H + 1, 0, ARENA.top);
+    wallGrad.addColorStop(0, '#fdf2f8');
+    wallGrad.addColorStop(1, '#f3e8ff');
+    bgCtx.fillStyle = wallGrad;
+    bgCtx.fillRect(ARENA.left, TOP_BAR_H + 2, ARENA.right - ARENA.left, ARENA.top - TOP_BAR_H - 2);
+
+    // Swag Curtains & Gold Trim along Top Hall Wall
+    for (let sx = ARENA.left; sx < ARENA.right; sx += 96) {
+      bgCtx.fillStyle = 'rgba(244, 114, 182, 0.24)';
+      bgCtx.beginPath();
+      bgCtx.moveTo(sx, TOP_BAR_H + 2);
+      bgCtx.quadraticCurveTo(sx + 48, TOP_BAR_H + 26, sx + 96, TOP_BAR_H + 2);
+      bgCtx.fill();
+      bgCtx.strokeStyle = '#f59e0b';
+      bgCtx.lineWidth = 1.5;
+      bgCtx.stroke();
+    }
+
+    // Lush Floral & Gold Wood Perimeter Frame
+    bgCtx.fillStyle = '#3b2447';
+    bgCtx.fillRect(18, TOP_BAR_H + 2, 26, H - TOP_BAR_H - 12);
+    bgCtx.fillRect(ARENA.right, TOP_BAR_H + 2, 26, H - TOP_BAR_H - 12);
+    bgCtx.fillRect(18, ARENA.bottom, W - 36, 18);
+
+    // Grand Polished Marble Tile Floor with Subtle Reflections
+    const tileW = 64;
+    const tileH = 54;
+    for (let y = ARENA.top; y < ARENA.bottom; y += tileH) {
+      for (let x = ARENA.left; x < ARENA.right; x += tileW) {
+        const w = Math.min(tileW, ARENA.right - x);
+        const h = Math.min(tileH, ARENA.bottom - y);
+        const even = ((Math.floor((x - ARENA.left) / tileW) + Math.floor((y - ARENA.top) / tileH)) % 2) === 0;
+        bgCtx.fillStyle = even ? '#fffaf6' : '#f7ebe8';
+        bgCtx.fillRect(x, y, w, h);
+
+        // Subtle marble vein
+        if (decorRng() > 0.55) {
+          bgCtx.strokeStyle = 'rgba(214, 196, 204, 0.28)';
+          bgCtx.lineWidth = 1;
+          bgCtx.beginPath();
+          bgCtx.moveTo(x + 6, y + h * 0.3);
+          bgCtx.quadraticCurveTo(x + w * 0.5, y + h * 0.55, x + w - 6, y + h * 0.75);
+          bgCtx.stroke();
+        }
+      }
+    }
+
+    // Royal Red-Rose Wedding Aisle Carpets (Horizontal & Vertical Cross Aisles with Gold Borders!)
+    const hCarpetY = 434;
+    const hCarpetH = 68;
+    const vCarpetX = 606;
+    const vCarpetW = 68;
+
+    bgCtx.fillStyle = 'rgba(225, 29, 72, 0.16)';
+    bgCtx.fillRect(ARENA.left, hCarpetY, ARENA.right - ARENA.left, hCarpetH);
+    bgCtx.fillRect(vCarpetX, ARENA.top, vCarpetW, ARENA.bottom - ARENA.top);
+
+    // Gold Trim Lines on Wedding Carpet
+    bgCtx.strokeStyle = 'rgba(234, 179, 8, 0.55)';
+    bgCtx.lineWidth = 2.5;
+    bgCtx.beginPath();
+    bgCtx.moveTo(ARENA.left, hCarpetY + 4); bgCtx.lineTo(ARENA.right, hCarpetY + 4);
+    bgCtx.moveTo(ARENA.left, hCarpetY + hCarpetH - 4); bgCtx.lineTo(ARENA.right, hCarpetY + hCarpetH - 4);
+    bgCtx.moveTo(vCarpetX + 4, ARENA.top); bgCtx.lineTo(vCarpetX + 4, ARENA.bottom);
+    bgCtx.moveTo(vCarpetX + vCarpetW - 4, ARENA.top); bgCtx.lineTo(vCarpetX + vCarpetW - 4, ARENA.bottom);
+    bgCtx.stroke();
+
+    // Center Medallion Mosaic on Ballroom Floor
+    bgCtx.save();
+    bgCtx.translate(640, 468);
+    bgCtx.fillStyle = 'rgba(253, 224, 71, 0.18)';
+    bgCtx.beginPath();
+    bgCtx.arc(0, 0, 74, 0, Math.PI * 2);
+    bgCtx.fill();
+    bgCtx.strokeStyle = 'rgba(234, 179, 8, 0.5)';
+    bgCtx.lineWidth = 2.5;
+    bgCtx.stroke();
+    bgCtx.restore();
+
+    // Diagonal Warm Sunlight / Chandelier Light Beams across Ballroom Floor
+    for (let b = 0; b < 3; b++) {
+      const bx = 240 + b * 360;
+      const beam = bgCtx.createLinearGradient(bx, ARENA.top, bx + 180, ARENA.bottom);
+      beam.addColorStop(0, 'rgba(255, 250, 220, 0.16)');
+      beam.addColorStop(1, 'rgba(255, 250, 220, 0.0)');
+      bgCtx.fillStyle = beam;
+      bgCtx.beginPath();
+      bgCtx.moveTo(bx - 50, ARENA.top);
+      bgCtx.lineTo(bx + 70, ARENA.top);
+      bgCtx.lineTo(bx + 250, ARENA.bottom);
+      bgCtx.lineTo(bx + 90, ARENA.bottom);
+      bgCtx.closePath();
+      bgCtx.fill();
+    }
+
+    // Golden Hall Border Molding
+    bgCtx.strokeStyle = '#eab308';
+    bgCtx.lineWidth = 4;
+    bgCtx.strokeRect(ARENA.left, ARENA.top, ARENA.right - ARENA.left, ARENA.bottom - ARENA.top);
+
+    // Rose Garland Clusters around Perimeter Molding
+    const garlandCols = ['#fda4af', '#fff1f2', '#fde047', '#f472b6', '#e9d5ff'];
+    for (let i = 0; i < 96; i++) {
+      const side = i % 3;
+      const t = ((i * 61) % 100) / 100;
+      let gx = 0, gy = 0;
+      if (side === 0) { gx = 31; gy = ARENA.top + 16 + t * (ARENA.bottom - ARENA.top - 32); }
+      else if (side === 1) { gx = W - 31; gy = ARENA.top + 16 + t * (ARENA.bottom - ARENA.top - 32); }
+      else { gx = ARENA.left + 20 + t * (ARENA.right - ARENA.left - 40); gy = ARENA.bottom + 8; }
+
+      bgCtx.fillStyle = '#2e7d47';
+      bgCtx.beginPath();
+      bgCtx.arc(gx, gy, 9, 0, Math.PI * 2);
+      bgCtx.fill();
+      bgCtx.fillStyle = garlandCols[i % garlandCols.length];
+      bgCtx.beginPath();
+      bgCtx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+      bgCtx.fill();
+    }
+
+    // Subtle Floral Rug Pads at the 12 Spawn/Goal Spots
+    SPOTS.forEach((s) => {
+      bgCtx.fillStyle = 'rgba(253, 224, 71, 0.20)';
+      bgCtx.beginPath();
+      bgCtx.ellipse(s.x, s.y + 10, 32, 20, 0, 0, Math.PI * 2);
+      bgCtx.fill();
+      bgCtx.strokeStyle = 'rgba(244, 114, 182, 0.42)';
+      bgCtx.lineWidth = 2;
+      bgCtx.stroke();
+    });
+  }
+  buildStaticBackground();
+
+  // --- Game State ---
+  let globalTick = 0;
+  let roundIndex = 0;
+  let currentStage = 1; // 1: 0..2 clones, 2: 3..7 clones, 3: 8+ clones
+  let stageBannerTimer = 0;
+
+  const clones = [];         // Accumulated translucent past selves running exact paths
+  const pearls = [];         // Accumulated scattered pearls remaining on hall floor
+  const deliveredRings = []; // Accumulated delivered rings growing 1-by-1 in slim top ribbon
+  const particles = [];
+  const shockwaves = [];
+
+  let flyingRing = null;
+  let cloneBirthAnim = null;
+  let transitionTimer = 0;
+  let idleTicks = 0;
+
+  const pointer = {
+    down: false,
+    x: 0,
+    y: 0,
+    id: null
+  };
+
+  // Player Girl (2x visual stature, collision radius calibrated for comfortable dodging)
+  const girl = {
+    x: SPOTS[0].x,
+    y: SPOTS[0].y,
+    vx: 0,
+    vy: 0,
+    r: 23,
+    facing: 1,
+    walkPhase: 0,
+    slipTimer: 0,
+    slipCooldown: 0,
+    bumpTimer: 0,
+    spawnGrace: 45,
+    gemIdx: 0
+  };
+
+  // Bride (2x visual stature with big white wedding gown & flowing veil)
+  const bride = {
+    x: SPOTS[1].x,
+    y: SPOTS[1].y,
+    r: 32,
+    joyTimer: 0
+  };
+
+  let currentRecording = [];
+  let hasStartedMoving = false;
+  let pendingRecording = null;
+
+  function getStageForClones(count) {
+    if (count >= 8) return 3;
+    if (count >= 3) return 2;
+    return 1;
+  }
+
+  function setupRound(rIdx) {
+    const pair = ROUTE_PAIRS[rIdx % ROUTE_PAIRS.length];
+    const sSpot = SPOTS[pair[0]];
+    const bSpot = SPOTS[pair[1]];
+
+    girl.x = sSpot.x;
+    girl.y = sSpot.y;
+    girl.vx = 0;
+    girl.vy = 0;
+    girl.facing = bSpot.x >= sSpot.x ? 1 : -1;
+    girl.slipTimer = 0;
+    girl.slipCooldown = 0;
+    girl.bumpTimer = 0;
+    girl.spawnGrace = 42;
+    girl.gemIdx = rIdx % GEM_COLORS.length;
+
+    bride.x = bSpot.x;
+    bride.y = bSpot.y;
+    bride.joyTimer = 0;
+
+    currentRecording = [];
+    hasStartedMoving = false;
+    idleTicks = 0;
+
+    // Synchronously rewind all accumulated past clones to frame 0 of their recorded trajectory
+    clones.forEach((c) => {
+      c.cursor = 0;
+      c.knockX = 0;
+      c.knockY = 0;
+      c.knockVx = 0;
+      c.knockVy = 0;
+      c.hitCooldown = 0;
+      c.dizzyTimer = 0;
+      c.slipSpin = 0;
+      if (c.path.length > 0) {
+        c.x = c.path[0].x;
+        c.y = c.path[0].y;
+        c.facing = c.path[0].facing;
+      }
+    });
+
+    spawnSparkles(girl.x, girl.y, '#fde047', 16);
+    spawnSparkles(bride.x, bride.y, '#f472b6', 14);
+  }
+
+  setupRound(0);
+
+  // --- Effects & Persistent Pearl Spawners ---
+  function spawnSparkles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      if (particles.length > 380) particles.shift();
+      const ang = (Math.PI * 2 * i) / count + ((i * 1.7) % 0.5);
+      const spd = 1.6 + ((i * 13) % 10) * 0.42;
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 3.5 + (i % 4),
+        color,
+        life: 24 + (i % 16),
+        maxLife: 40,
+        kind: 'star'
+      });
+    }
+  }
+
+  function spawnHearts(x, y, count) {
+    for (let i = 0; i < count; i++) {
+      if (particles.length > 380) particles.shift();
+      const ang = -Math.PI / 2 + ((i / Math.max(1, count - 1)) - 0.5) * 2.2;
+      const spd = 2.0 + (i % 5) * 0.7;
+      particles.push({
+        x: x + ((i % 5) - 2) * 8,
+        y: y + ((i % 3) - 1) * 8,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 1.1,
+        size: 7 + (i % 5),
+        color: i % 2 === 0 ? '#fb7185' : '#f472b6',
+        life: 40 + (i % 18),
+        maxLife: 58,
+        kind: 'heart'
+      });
+    }
+  }
+
+  function scatterPearls(x, y, count, isChain) {
+    const tints = ['#ffffff', '#fff1f5', '#fef9c3', '#e0f2fe', '#fae8ff'];
+    for (let i = 0; i < count; i++) {
+      if (pearls.length >= MAX_PEARLS) {
+        pearls.shift();
+      }
+      const ang = (Math.PI * 2 * i) / count + ((globalTick + i * 7) % 11) * 0.05;
+      const spd = (isChain ? 3.5 : 2.5) + ((i * 19) % 10) * 0.45;
+      pearls.push({
+        x,
+        y,
+        z: 14 + (i % 5) * 3,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        vz: 3.4 + (i % 4) * 0.85,
+        r: 6.4 + (i % 3) * 0.8,
+        tint: tints[i % tints.length],
+        age: 0
+      });
+    }
+
+    shockwaves.push({
+      x, y,
+      r: 10,
+      maxR: isChain ? 96 : 62,
+      color: isChain ? '#38bdf8' : '#fde047',
+      isChain,
+      life: 22,
+      maxLife: 22
+    });
+
+    GUESTS.forEach((g) => {
+      if (Math.hypot(g.x - x, g.y - y) < 220) {
+        g.surpriseTimer = 40;
+      }
+    });
+  }
+
+  // --- Pointer / Touch Handling (Drag Only) ---
+  function toLogicalCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  function checkMuteTap(lx, ly) {
+    if (lx >= 8 && lx <= 60 && ly >= 4 && ly <= 52) {
+      Sound.muted = !Sound.muted;
+      return true;
+    }
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    if (checkMuteTap(pt.x, pt.y)) return;
+    pointer.down = true;
+    pointer.id = e.pointerId;
+    pointer.x = pt.x;
+    pointer.y = pt.y;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointer.down || (pointer.id !== null && e.pointerId !== pointer.id)) return;
+    e.preventDefault();
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    pointer.x = pt.x;
+    pointer.y = pt.y;
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (pointer.id !== null && e.pointerId !== undefined && e.pointerId !== pointer.id) return;
+    pointer.down = false;
+    pointer.id = null;
+  }
+  canvas.addEventListener('pointerup', endPointer, { passive: false });
+  canvas.addEventListener('pointercancel', endPointer, { passive: false });
+  document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  // --- Slim Ribbon Dynamic Ring Slot Position (NO Empty Placeholders!) ---
+  function getDeliveredRingPos(idx, totalAfter) {
+    const startX = 114;
+    const maxAvailW = 910;
+    const step = totalAfter <= 1 ? 42 : Math.min(42, maxAvailW / (totalAfter - 1));
+    return {
+      x: startX + idx * step,
+      y: 27
+    };
+  }
+
+  // --- Physics, Clone Replay & Slip-Chain Update ---
+  function resolveDecorCollisions(ent) {
+    for (let i = 0; i < DECORATIONS.length; i++) {
+      const d = DECORATIONS[i];
+      const dx = ent.x - d.x;
+      const dy = ent.y - d.y;
+      const dist = Math.hypot(dx, dy);
+      const minDist = ent.r + d.r * 0.88;
+      if (dist < minDist && dist > 0.001) {
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const push = minDist - dist;
+        ent.x += nx * push;
+        ent.y += ny * push;
+        const dot = ent.vx * nx + ent.vy * ny;
+        if (dot < 0) {
+          ent.vx -= 1.35 * dot * nx;
+          ent.vy -= 1.35 * dot * ny;
+        }
+      }
+    }
+    ent.x = Math.max(ARENA.left + ent.r, Math.min(ARENA.right - ent.r, ent.x));
+    ent.y = Math.max(ARENA.top + ent.r, Math.min(ARENA.bottom - ent.r, ent.y));
+  }
+
+  function triggerDelivery() {
+    transitionTimer = 70;
+    bride.joyTimer = 70;
+    pointer.down = false;
+    Sound.playDeliver();
+    spawnHearts(bride.x, bride.y - 34, 20);
+    spawnSparkles(bride.x, bride.y - 10, '#fde047', 22);
+
+    GUESTS.forEach((g) => { g.cheerTimer = 70; });
+
+    if (currentRecording.length < 12) {
+      const pair = ROUTE_PAIRS[roundIndex % ROUTE_PAIRS.length];
+      const s = SPOTS[pair[0]];
+      for (let k = 0; k <= 16; k++) {
+        const t = k / 16;
+        currentRecording.push({
+          x: s.x + (bride.x - s.x) * t,
+          y: s.y + (bride.y - s.y) * t,
+          facing: bride.x >= s.x ? 1 : -1
+        });
+      }
+    }
+    pendingRecording = currentRecording.slice();
+
+    const nextTotal = deliveredRings.length + 1;
+    const targetPos = getDeliveredRingPos(deliveredRings.length, nextTotal);
+    flyingRing = {
+      startX: girl.x,
+      startY: girl.y - 54,
+      targetX: targetPos.x,
+      targetY: targetPos.y,
+      gemIdx: girl.gemIdx,
+      t: 0,
+      dur: 34
+    };
+  }
+
+  function updateClones() {
+    const ghostPalettes = [
+      { dress: '#7dd3fc', glow: '#38bdf8' },
+      { dress: '#c4b5fd', glow: '#a855f7' },
+      { dress: '#6ee7b7', glow: '#10b981' },
+      { dress: '#fda4af', glow: '#f43f5e' },
+      { dress: '#fde047', glow: '#eab308' },
+      { dress: '#a5b4fc', glow: '#6366f1' }
+    ];
+
+    for (let i = 0; i < clones.length; i++) {
+      const c = clones[i];
+      if (c.hitCooldown > 0) c.hitCooldown--;
+      if (c.dizzyTimer > 0) c.dizzyTimer--;
+      if (c.slipSpin > 0) c.slipSpin--;
+
+      const totalLoop = c.path.length + 22;
+      c.cursor = (c.cursor + 1) % totalLoop;
+
+      let baseX, baseY;
+      if (c.cursor < c.path.length) {
+        const frame = c.path[c.cursor];
+        baseX = frame.x;
+        baseY = frame.y;
+        c.facing = frame.facing;
+        c.loopFade = 1;
+      } else {
+        const last = c.path[c.path.length - 1];
+        baseX = last.x;
+        baseY = last.y;
+        const rem = c.cursor - c.path.length;
+        c.loopFade = rem < 11 ? 1 - rem / 11 : (rem - 11) / 11;
+        if (rem === 11) {
+          baseX = c.path[0].x;
+          baseY = c.path[0].y;
+        }
+      }
+
+      // Knockback / pearl-slip spring displacement returning smoothly to recorded path
+      c.knockX += c.knockVx;
+      c.knockY += c.knockVy;
+      c.knockVx *= 0.87;
+      c.knockVy *= 0.87;
+      c.knockX *= 0.89;
+      c.knockY *= 0.89;
+
+      c.x = baseX + c.knockX;
+      c.y = baseY + c.knockY;
+      c.walkPhase += 0.25;
+
+      const pal = ghostPalettes[i % ghostPalettes.length];
+      c.tint = pal.dress;
+      c.glow = pal.glow;
+
+      // Clones ALSO slip slightly when running fast across dense pearl puddles, triggering multi-clone chain bumps!
+      if (c.hitCooldown === 0 && c.slipSpin === 0 && c.loopFade > 0.8 && (globalTick + i * 11) % 6 === 0) {
+        for (let pIdx = 0; pIdx < pearls.length; pIdx++) {
+          const p = pearls[pIdx];
+          if (p.z > 1 || p.age < 30) continue;
+          if (Math.hypot(c.x - p.x, (c.y + 18) - p.y) < 18) {
+            c.slipSpin = 22;
+            c.knockVx += c.facing * 4.8;
+            c.knockVy += ((i % 2 === 0) ? 1 : -1) * 4.2;
+            p.vx += c.facing * 3.5;
+            p.vy -= 2.0;
+            spawnSparkles(p.x, p.y, '#bae6fd', 6);
+            break;
+          }
+        }
+      }
+    }
+
+    // Clone-to-Clone Domino Chain Collisions!
+    for (let i = 0; i < clones.length; i++) {
+      const a = clones[i];
+      const knockSpd = Math.hypot(a.knockVx, a.knockVy);
+      if (knockSpd < 1.6) continue;
+      for (let j = 0; j < clones.length; j++) {
+        if (i === j) continue;
+        const b = clones[j];
+        if (b.hitCooldown > 0 || b.loopFade < 0.5) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 44 && dist > 0.01) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          b.knockVx = nx * 7.4;
+          b.knockVy = ny * 7.4;
+          b.hitCooldown = 36;
+          b.dizzyTimer = 30;
+          a.knockVx *= -0.5;
+          a.knockVy *= -0.5;
+          Sound.playBump(true);
+          scatterPearls((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, 10, true);
+        }
+      }
+    }
+  }
+
+  function updatePearls() {
+    for (let i = 0; i < pearls.length; i++) {
+      const p = pearls[i];
+      p.age++;
+      p.x += p.vx;
+      p.y += p.vy;
+
+      if (p.z > 0 || p.vz !== 0) {
+        p.z += p.vz;
+        p.vz -= 0.44;
+        if (p.z <= 0) {
+          p.z = 0;
+          if (Math.abs(p.vz) > 1.1) {
+            p.vz = -p.vz * 0.46;
+          } else {
+            p.vz = 0;
+          }
+        }
+        p.vx *= 0.96;
+        p.vy *= 0.96;
+      } else {
+        p.vx *= 0.90;
+        p.vy *= 0.90;
+      }
+
+      if (p.x < ARENA.left + p.r) { p.x = ARENA.left + p.r; p.vx = Math.abs(p.vx) * 0.75; }
+      if (p.x > ARENA.right - p.r) { p.x = ARENA.right - p.r; p.vx = -Math.abs(p.vx) * 0.75; }
+      if (p.y < ARENA.top + p.r) { p.y = ARENA.top + p.r; p.vy = Math.abs(p.vy) * 0.75; }
+      if (p.y > ARENA.bottom - p.r) { p.y = ARENA.bottom - p.r; p.vy = -Math.abs(p.vy) * 0.75; }
+
+      for (let dIdx = 0; dIdx < 10; dIdx++) {
+        const d = DECORATIONS[dIdx];
+        const dx = p.x - d.x;
+        const dy = p.y - d.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < d.r * 0.9 + p.r && dist > 0.01) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          p.x = d.x + nx * (d.r * 0.9 + p.r);
+          p.y = d.y + ny * (d.r * 0.9 + p.r);
+          p.vx += nx * 0.85;
+          p.vy += ny * 0.85;
+        }
+      }
+    }
+  }
+
+  function updatePlayer() {
+    if (girl.spawnGrace > 0 && hasStartedMoving) girl.spawnGrace--;
+    if (girl.slipCooldown > 0) girl.slipCooldown--;
+    if (girl.bumpTimer > 0) girl.bumpTimer--;
+
+    if (girl.slipTimer > 0) {
+      // Uncontrollable banana-peel slide on floor pearls!
+      girl.slipTimer--;
+      if (pointer.down) {
+        const dx = pointer.x - girl.x;
+        const dy = pointer.y - girl.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 6) {
+          girl.vx += (dx / dist) * 0.24;
+          girl.vy += (dy / dist) * 0.24;
+        }
+      }
+      const spd = Math.hypot(girl.vx, girl.vy);
+      if (spd > 10.6) {
+        girl.vx = (girl.vx / spd) * 10.6;
+        girl.vy = (girl.vy / spd) * 10.6;
+      }
+      girl.vx *= 0.986;
+      girl.vy *= 0.986;
+
+      if (globalTick % 2 === 0) {
+        particles.push({
+          x: girl.x + ((globalTick % 3) - 1) * 8,
+          y: girl.y + 24,
+          vx: -girl.vx * 0.2,
+          vy: -girl.vy * 0.2,
+          size: 5,
+          color: '#7dd3fc',
+          life: 16,
+          maxLife: 16,
+          kind: 'circle'
+        });
+      }
+    } else if (pointer.down) {
+      idleTicks = 0;
+      const dx = pointer.x - girl.x;
+      const dy = pointer.y - girl.y;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist > 3) {
+        if (!hasStartedMoving) {
+          hasStartedMoving = true;
+          girl.spawnGrace = 18;
+        }
+        const maxSpeed = 8.0;
+        const targetSpeed = Math.min(maxSpeed, dist * 0.36);
+        const tx = (dx / dist) * targetSpeed;
+        const ty = (dy / dist) * targetSpeed;
+        girl.vx += (tx - girl.vx) * 0.45;
+        girl.vy += (ty - girl.vy) * 0.45;
+      } else {
+        girl.vx *= 0.65;
+        girl.vy *= 0.65;
+      }
+    } else {
+      idleTicks++;
+      girl.vx *= 0.75;
+      girl.vy *= 0.75;
+    }
+
+    girl.x += girl.vx;
+    girl.y += girl.vy;
+
+    const moveSpd = Math.hypot(girl.vx, girl.vy);
+    if (Math.abs(girl.vx) > 0.35) {
+      girl.facing = girl.vx > 0 ? 1 : -1;
+    }
+    if (moveSpd > 0.8) {
+      girl.walkPhase += moveSpd * 0.055;
+      if (globalTick % 14 === 0 && girl.slipTimer === 0) {
+        Sound.playStep();
+      }
+    }
+
+    resolveDecorCollisions(girl);
+
+    // Record exact player trajectory for Does-Not-Commute replay
+    if (hasStartedMoving && currentRecording.length < 2400) {
+      currentRecording.push({
+        x: girl.x,
+        y: girl.y,
+        facing: girl.facing
+      });
+    }
+
+    // Step on Scattered Pearls -> SLIP & CURVE into nearby Clone for Visible Chain Reaction!
+    if (moveSpd > 1.1 && girl.spawnGrace <= 0) {
+      for (let i = 0; i < pearls.length; i++) {
+        const p = pearls[i];
+        if (p.z > 2 || p.age < 22) continue;
+        const footY = girl.y + 20;
+        const dist = Math.hypot(girl.x - p.x, footY - p.y);
+        if (dist < girl.r + p.r + 3) {
+          // Kick pearl across floor (pearls remain permanently on the ballroom floor!)
+          const kAng = Math.atan2(p.y - footY, p.x - girl.x);
+          p.vx += Math.cos(kAng) * 4.5 + girl.vx * 0.35;
+          p.vy += Math.sin(kAng) * 4.5 + girl.vy * 0.35;
+
+          if (girl.slipTimer <= 0 && girl.slipCooldown <= 0) {
+            girl.slipTimer = 36;
+            girl.slipCooldown = 46;
+            let dirX = girl.vx / moveSpd;
+            let dirY = girl.vy / moveSpd;
+
+            // Gentle magnetic banana-peel slide toward a nearby active clone so slip->bump chain happens reliably!
+            let bestClone = null;
+            let bestDist = 260;
+            for (let cIdx = 0; cIdx < clones.length; cIdx++) {
+              const c = clones[cIdx];
+              if (c.hitCooldown > 0 || c.loopFade < 0.6) continue;
+              const cdx = c.x - girl.x;
+              const cdy = c.y - girl.y;
+              const cDist = Math.hypot(cdx, cdy);
+              if (cDist < bestDist && cDist > 26) {
+                const dot = (cdx / cDist) * dirX + (cdy / cDist) * dirY;
+                if (dot > 0.2) {
+                  bestDist = cDist;
+                  bestClone = c;
+                }
+              }
+            }
+            if (bestClone) {
+              const toCx = bestClone.x - girl.x;
+              const toCy = bestClone.y - girl.y;
+              const toLen = Math.hypot(toCx, toCy) || 1;
+              dirX = dirX * 0.66 + (toCx / toLen) * 0.34;
+              dirY = dirY * 0.66 + (toCy / toLen) * 0.34;
+              const nLen = Math.hypot(dirX, dirY) || 1;
+              dirX /= nLen;
+              dirY /= nLen;
+            }
+
+            girl.vx = dirX * 10.0;
+            girl.vy = dirY * 10.0;
+            Sound.playSlip();
+            spawnSparkles(p.x, p.y, '#38bdf8', 12);
+          }
+        }
+      }
+    }
+
+    // Collide with Translucent Past Clones -> Scatter Pearls (+ Chain Reaction!)
+    if (girl.spawnGrace <= 0) {
+      for (let i = 0; i < clones.length; i++) {
+        const c = clones[i];
+        if (c.hitCooldown > 0 || c.loopFade < 0.5) continue;
+        const dx = girl.x - c.x;
+        const dy = girl.y - c.y;
+        const dist = Math.hypot(dx, dy);
+        const minDist = girl.r + 21;
+        if (dist < minDist) {
+          const nx = dist > 0.01 ? dx / dist : 1;
+          const ny = dist > 0.01 ? dy / dist : 0;
+          const isChain = girl.slipTimer > 0;
+
+          girl.x = c.x + nx * (minDist + 3);
+          girl.y = c.y + ny * (minDist + 3);
+          girl.vx = nx * (isChain ? 8.6 : 7.0);
+          girl.vy = ny * (isChain ? 8.6 : 7.0);
+          girl.bumpTimer = 20;
+
+          c.knockVx = -nx * (isChain ? 9.4 : 7.0);
+          c.knockVy = -ny * (isChain ? 9.4 : 7.0);
+          c.hitCooldown = 36;
+          c.dizzyTimer = 32;
+
+          const midX = (girl.x + c.x) * 0.5;
+          const midY = (girl.y + c.y) * 0.5;
+          Sound.playBump(isChain);
+          scatterPearls(midX, midY, isChain ? 16 : 11, isChain);
+          spawnSparkles(midX, midY, isChain ? '#38bdf8' : '#fde047', isChain ? 20 : 12);
+        }
+      }
+    }
+
+    // Reach the Bride!
+    if (Math.hypot(girl.x - bride.x, girl.y - bride.y) < 66) {
+      triggerDelivery();
+    }
+  }
+
+  function updateTransition() {
+    transitionTimer--;
+
+    if (flyingRing) {
+      flyingRing.t++;
+      if (flyingRing.t >= flyingRing.dur) {
+        deliveredRings.push({
+          gemIdx: flyingRing.gemIdx,
+          bornTick: globalTick
+        });
+        const pos = getDeliveredRingPos(deliveredRings.length - 1, deliveredRings.length);
+        spawnSparkles(pos.x, pos.y, '#fde047', 14);
+        flyingRing = null;
+      }
+    }
+
+    // Spawn the newly recorded translucent clone visibly at start of its trajectory
+    if (transitionTimer === 34 && pendingRecording) {
+      const startFrame = pendingRecording[0];
+      if (clones.length >= MAX_CLONES) {
+        clones.shift();
+      }
+      clones.push({
+        path: pendingRecording,
+        cursor: 0,
+        x: startFrame.x,
+        y: startFrame.y,
+        facing: startFrame.facing,
+        walkPhase: 0,
+        knockX: 0,
+        knockY: 0,
+        knockVx: 0,
+        knockVy: 0,
+        hitCooldown: 0,
+        dizzyTimer: 0,
+        slipSpin: 0,
+        loopFade: 1,
+        tint: '#7dd3fc',
+        glow: '#38bdf8'
+      });
+      cloneBirthAnim = {
+        x: startFrame.x,
+        y: startFrame.y,
+        life: 34,
+        maxLife: 34
+      };
+      Sound.playCloneSpawn();
+      spawnSparkles(startFrame.x, startFrame.y, '#38bdf8', 20);
+      pendingRecording = null;
+
+      const nextStage = getStageForClones(clones.length);
+      if (nextStage > currentStage) {
+        currentStage = nextStage;
+        stageBannerTimer = 110;
+        Sound.playStageUp();
+      }
+    }
+
+    if (transitionTimer <= 0) {
+      roundIndex++;
+      setupRound(roundIndex);
+    }
+  }
+
+  function updateAmbientEffects() {
+    const rate = currentStage === 1 ? 26 : currentStage === 2 ? 14 : 6;
+    if (globalTick % rate === 0 && particles.length < 360) {
+      const cols1 = ['#fff1f2', '#ffe4e6', '#fbcfe8'];
+      const cols2 = ['#fef08a', '#fde047', '#fbcfe8', '#fed7aa'];
+      const cols3 = ['#fb7185', '#38bdf8', '#fde047', '#34d399', '#c084fc', '#f472b6'];
+      const palette = currentStage === 1 ? cols1 : currentStage === 2 ? cols2 : cols3;
+      const rx = ARENA.left + ((globalTick * 97) % (ARENA.right - ARENA.left));
+      particles.push({
+        x: rx,
+        y: ARENA.top - 6,
+        vx: Math.sin(globalTick * 0.1) * 0.9,
+        vy: 1.1 + (globalTick % 4) * 0.35,
+        size: currentStage === 3 ? 6 : 4.5,
+        color: palette[globalTick % palette.length],
+        life: 165,
+        maxLife: 165,
+        kind: currentStage === 3 ? 'confetti' : 'petal'
+      });
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.x += pt.vx;
+      pt.y += pt.vy;
+      if (pt.kind === 'petal' || pt.kind === 'confetti') {
+        pt.x += Math.sin(globalTick * 0.06 + i) * 0.45;
+      } else {
+        pt.vx *= 0.94;
+        pt.vy *= 0.94;
+      }
+      pt.life--;
+      if (pt.life <= 0 || pt.y > ARENA.bottom + 14) {
+        particles.splice(i, 1);
+      }
+    }
+
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      const sw = shockwaves[i];
+      sw.life--;
+      sw.r += (sw.maxR - sw.r) * 0.25;
+      if (sw.life <= 0) shockwaves.splice(i, 1);
+    }
+
+    if (cloneBirthAnim) {
+      cloneBirthAnim.life--;
+      if (cloneBirthAnim.life <= 0) cloneBirthAnim = null;
+    }
+    if (stageBannerTimer > 0) stageBannerTimer--;
+    if (bride.joyTimer > 0) bride.joyTimer--;
+
+    GUESTS.forEach((g) => {
+      if (g.surpriseTimer > 0) g.surpriseTimer--;
+      if (g.cheerTimer > 0) g.cheerTimer--;
+    });
+  }
+
+  function update() {
+    globalTick++;
+    Sound.tickBGM(currentStage);
+    updateClones();
+    updatePearls();
+
+    if (transitionTimer > 0) {
+      updateTransition();
+    } else {
+      updatePlayer();
+    }
+    updateAmbientEffects();
+  }
+
+  // --- Vector Art Helpers (Zero Text / Zero Numbers) ---
+  function drawHeartPath(x, y, s) {
+    ctx.beginPath();
+    ctx.moveTo(x, y + s * 0.35);
+    ctx.bezierCurveTo(x, y - s * 0.25, x - s, y - s * 0.25, x - s, y + s * 0.25);
+    ctx.bezierCurveTo(x - s, y + s * 0.75, x, y + s * 1.1, x, y + s * 1.3);
+    ctx.bezierCurveTo(x, y + s * 1.1, x + s, y + s * 0.75, x + s, y + s * 0.25);
+    ctx.bezierCurveTo(x + s, y - s * 0.25, x, y - s * 0.25, x, y + s * 0.35);
+    ctx.closePath();
+  }
+
+  function drawStar(x, y, spikes, outerR, innerR, rot = 0) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  // Large Expressive 3D Ring with Golden Band, Prongs & Sparkling Faceted Gem
+  function drawRingIcon(x, y, scale, gemIdx, spin = 0) {
+    const gem = GEM_COLORS[gemIdx % GEM_COLORS.length];
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+
+    // Outer Golden Band Shadow
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 5.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 11, 9.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Bright Golden Band
+    ctx.strokeStyle = gem.rim;
+    ctx.lineWidth = 3.6;
+    ctx.beginPath();
+    ctx.ellipse(0, 5.5, 11, 9.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Golden Prong Setting
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.moveTo(-6, -2);
+    ctx.lineTo(6, -2);
+    ctx.lineTo(4, 2);
+    ctx.lineTo(-4, 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Big Faceted Gemstone
+    ctx.fillStyle = gem.dark;
+    ctx.beginPath();
+    ctx.moveTo(0, -17);
+    ctx.lineTo(11, -8);
+    ctx.lineTo(5, 0);
+    ctx.lineTo(-5, 0);
+    ctx.lineTo(-11, -8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = gem.main;
+    ctx.beginPath();
+    ctx.moveTo(0, -17);
+    ctx.lineTo(9, -8);
+    ctx.lineTo(4, -1);
+    ctx.lineTo(-4, -1);
+    ctx.lineTo(-9, -8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Top Table Facet Highlight
+    ctx.fillStyle = gem.light;
+    ctx.beginPath();
+    ctx.moveTo(0, -14.5);
+    ctx.lineTo(6, -8.5);
+    ctx.lineTo(0, -4.5);
+    ctx.lineTo(-6, -8.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Twinkle Star
+    const tw = 0.78 + Math.sin(spin) * 0.35;
+    ctx.fillStyle = '#ffffff';
+    drawStar(5.5, -12.5, 4, 5.5 * tw, 1.8 * tw, spin * 0.4);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // --- 3D Banquet Chair Helper (Fixes Defect 3: Real 3D Chairs around Banquet Tables!) ---
+  function drawBanquetChair(cx, cy, facingToCenterAngle) {
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Chair floor shadow
+    ctx.fillStyle = 'rgba(35, 18, 46, 0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 10, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Gold Chair Legs
+    ctx.strokeStyle = '#ca8a04';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(-6, 3); ctx.lineTo(-7, 10);
+    ctx.moveTo(6, 3); ctx.lineTo(7, 10);
+    ctx.stroke();
+
+    // Padded Cream Velvet Seat Cushion (3D ellipse)
+    ctx.fillStyle = '#fef3c7';
+    ctx.strokeStyle = '#eab308';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.ellipse(0, 2, 9.5, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Arched Gold & Ribbon Chair Backrest positioned away from table center
+    const bx = -Math.cos(facingToCenterAngle) * 5.5;
+    const by = -Math.sin(facingToCenterAngle) * 4.5 - 6;
+    ctx.fillStyle = '#fffbeb';
+    ctx.strokeStyle = '#eab308';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(bx, by, 8, 9.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pink Satin Sash Bow on Chair Back
+    ctx.fillStyle = '#f472b6';
+    ctx.beginPath();
+    ctx.ellipse(bx, by + 1, 6.5, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // --- 3D Stereoscopic Wedding Hall Furniture & Centerpieces (Fixes Defect 3!) ---
+  function drawSingleDecor3D(d) {
+    if (d.type === 'banquetTable') {
+      const rx = d.r + 3;
+      const ry = d.r * 0.72;
+
+      // Back Chairs (drawn behind table skirt!)
+      drawBanquetChair(d.x - rx * 0.78, d.y - ry * 0.72, Math.PI * 0.25);
+      drawBanquetChair(d.x + rx * 0.78, d.y - ry * 0.72, Math.PI * 0.75);
+
+      // Floor Drop Shadow
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.20)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 18, rx + 4, ry + 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3D Floor-Length Pleated Tablecloth Skirt (Cylinder Side)
+      const skirtGrad = ctx.createLinearGradient(d.x - rx, d.y, d.x + rx, d.y);
+      skirtGrad.addColorStop(0, '#e2d4dc');
+      skirtGrad.addColorStop(0.35, '#ffffff');
+      skirtGrad.addColorStop(0.75, '#f5eaef');
+      skirtGrad.addColorStop(1, '#d6c4cf');
+      ctx.fillStyle = skirtGrad;
+      ctx.beginPath();
+      ctx.moveTo(d.x - rx, d.y - 3);
+      ctx.lineTo(d.x - rx + 2, d.y + 15);
+      ctx.ellipse(d.x, d.y + 15, rx - 2, ry * 0.88, 0, Math.PI, 0, true);
+      ctx.lineTo(d.x + rx, d.y - 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // Vertical Fabric Pleat Folds & Scalloped Gold Hem on Skirt
+      ctx.strokeStyle = 'rgba(180, 155, 170, 0.45)';
+      ctx.lineWidth = 1.3;
+      for (let fx = -rx + 10; fx < rx; fx += 11) {
+        const drop = Math.sqrt(Math.max(0, 1 - (fx / rx) * (fx / rx))) * (ry * 0.85);
+        ctx.beginPath();
+        ctx.moveTo(d.x + fx, d.y + 2);
+        ctx.lineTo(d.x + fx, d.y + 14 + drop * 0.85);
+        ctx.stroke();
+      }
+
+      // Colored Satin Swag Drape Overhang
+      ctx.fillStyle = d.cloth;
+      ctx.strokeStyle = d.trim;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 2, rx + 0.5, ry + 1, 0, 0, Math.PI);
+      ctx.fill();
+      ctx.stroke();
+
+      // 3D Elliptical Tabletop Surface
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y - 4, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = d.trim;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      // Porcelain Plates & Wine Glasses on Tabletop
+      for (let p = 0; p < 4; p++) {
+        const pa = p * (Math.PI / 2) + 0.78;
+        const px = d.x + Math.cos(pa) * (rx * 0.66);
+        const py = d.y - 4 + Math.sin(pa) * (ry * 0.64);
+        ctx.fillStyle = '#f8fafc';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(px, py, 7.5, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Tiny Strawberry Petit-Cake Slice on Each Plate!
+        ctx.fillStyle = '#fffbeb';
+        ctx.fillRect(px - 3, py - 4, 6, 4);
+        ctx.fillStyle = '#f43f5e';
+        ctx.beginPath();
+        ctx.arc(px, py - 4.5, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Elevated 2-Tier Mini Wedding Cake + Tall Rose Bouquet Stand in Center of Table!
+      // Pedestal Stem
+      ctx.fillStyle = '#eab308';
+      ctx.fillRect(d.x - 12, d.y - 11, 4, 7);
+      ctx.beginPath();
+      ctx.ellipse(d.x - 10, d.y - 11, 11, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Mini 2-Tier Cream Cake on Left-Center of Table
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#fda4af';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(d.x - 18, d.y - 20, 16, 9, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(d.x - 15, d.y - 27, 10, 7, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e11d48';
+      ctx.beginPath();
+      ctx.arc(d.x - 10, d.y - 29, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tall Lush Floral Vase Bouquet on Right-Center of Table
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.moveTo(d.x + 6, d.y - 4);
+      ctx.lineTo(d.x + 3, d.y - 17);
+      ctx.lineTo(d.x + 13, d.y - 17);
+      ctx.lineTo(d.x + 10, d.y - 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Greenery Leaves
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.arc(d.x + 8, d.y - 22, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3D Layered Rose Blossoms
+      const roses = [[-5, -2], [5, -2], [0, -7], [-3, 3], [4, 3]];
+      roses.forEach(([ox, oy], ri) => {
+        ctx.fillStyle = ri % 2 === 0 ? d.flower : '#fff1f2';
+        ctx.beginPath();
+        ctx.arc(d.x + 8 + ox, d.y - 22 + oy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Front Chairs (drawn in front of table skirt for true 3D depth!)
+      drawBanquetChair(d.x - rx * 0.86, d.y + ry * 0.78, -Math.PI * 0.25);
+      drawBanquetChair(d.x + rx * 0.86, d.y + ry * 0.78, -Math.PI * 0.75);
+    }
+    else if (d.type === 'grandCake') {
+      // Grand 3-Tier Tall Wedding Cake Table in Center-Left!
+      const rx = 46, ry = 32;
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 18, rx + 4, ry + 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pink Draped Table Base
+      ctx.fillStyle = '#fce7f3';
+      ctx.beginPath();
+      ctx.moveTo(d.x - rx, d.y - 2);
+      ctx.lineTo(d.x - rx + 2, d.y + 16);
+      ctx.ellipse(d.x, d.y + 16, rx - 2, ry * 0.9, 0, Math.PI, 0, true);
+      ctx.lineTo(d.x + rx, d.y - 2);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#fff1f2';
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y - 3, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 3 Tall 3D Cylindrical Cake Tiers Rising Upward!
+      const tiers = [
+        { yBot: -4, h: 16, rx: 30, ry: 16, side: '#fff1f5', top: '#ffffff' },
+        { yBot: -20, h: 14, rx: 21, ry: 11, side: '#ffe4e6', top: '#fffafb' },
+        { yBot: -34, h: 12, rx: 13, ry: 7, side: '#fff1f5', top: '#ffffff' }
+      ];
+      tiers.forEach((tr) => {
+        ctx.fillStyle = tr.side;
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(d.x - tr.rx, d.y + tr.yBot - tr.h);
+        ctx.lineTo(d.x - tr.rx, d.y + tr.yBot);
+        ctx.ellipse(d.x, d.y + tr.yBot, tr.rx, tr.ry, 0, Math.PI, 0, true);
+        ctx.lineTo(d.x + tr.rx, d.y + tr.yBot - tr.h);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = tr.top;
+        ctx.beginPath();
+        ctx.ellipse(d.x, d.y + tr.yBot - tr.h, tr.rx, tr.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Strawberry & Cream Swirls along Rim
+        for (let s = -tr.rx + 5; s <= tr.rx - 5; s += 9) {
+          ctx.fillStyle = '#e11d48';
+          ctx.beginPath();
+          ctx.arc(d.x + s, d.y + tr.yBot - tr.h + tr.ry * 0.65, 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      });
+
+      // Golden Heart Cake Topper
+      drawHeartPath(d.x, d.y - 60, 8);
+      ctx.fillStyle = '#f43f5e';
+      ctx.fill();
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+    else if (d.type === 'champagneTower') {
+      // 3D Sparkling Crystal Champagne Glass Pyramid Table!
+      const rx = 46, ry = 32;
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 18, rx + 4, ry + 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.moveTo(d.x - rx, d.y - 2);
+      ctx.lineTo(d.x - rx + 2, d.y + 16);
+      ctx.ellipse(d.x, d.y + 16, rx - 2, ry * 0.9, 0, Math.PI, 0, true);
+      ctx.lineTo(d.x + rx, d.y - 2);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#fffbeb';
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y - 3, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Stacked 3D Coupes of Golden Champagne
+      const rows = [
+        { y: -8, cols: [-18, -6, 6, 18] },
+        { y: -21, cols: [-12, 0, 12] },
+        { y: -34, cols: [-6, 6] },
+        { y: -47, cols: [0] }
+      ];
+      rows.forEach((rw) => {
+        rw.cols.forEach((gx) => {
+          // Stem
+          ctx.strokeStyle = '#bae6fd';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(d.x + gx, d.y + rw.y);
+          ctx.lineTo(d.x + gx, d.y + rw.y - 6);
+          ctx.stroke();
+          // Golden Liquid Bowl
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.82)';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(d.x + gx, d.y + rw.y - 10, 6, 0, Math.PI);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        });
+      });
+
+      const sp = 0.7 + 0.3 * Math.sin(globalTick * 0.2);
+      ctx.fillStyle = '#ffffff';
+      drawStar(d.x + 3, d.y - 60, 4, 6 * sp, 2 * sp, globalTick * 0.08);
+      ctx.fill();
+    }
+    else if (d.type === 'floralColumn') {
+      // 3D Fluted Roman Marble Pedestal Column with Giant Rose Arrangement on Top
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.2)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 12, 24, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Square Marble Plinth Base
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(d.x - 18, d.y - 2, 36, 13, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Fluted Column Shaft
+      const colGrad = ctx.createLinearGradient(d.x - 13, d.y, d.x + 13, d.y);
+      colGrad.addColorStop(0, '#cbd5e1');
+      colGrad.addColorStop(0.45, '#ffffff');
+      colGrad.addColorStop(1, '#94a3b8');
+      ctx.fillStyle = colGrad;
+      ctx.fillRect(d.x - 13, d.y - 34, 26, 34);
+
+      // Capital Molding
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.roundRect(d.x - 17, d.y - 39, 34, 7, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      // Lush Cascading Wedding Bouquet on Pedestal Top
+      ctx.fillStyle = '#15803d';
+      ctx.beginPath();
+      ctx.arc(d.x, d.y - 49, 17, 0, Math.PI * 2);
+      ctx.fill();
+      const blossoms = [[-8, -2], [8, -2], [0, -9], [-5, 5], [6, 5], [0, -1]];
+      blossoms.forEach(([bx, by], bi) => {
+        ctx.fillStyle = bi % 2 === 0 ? d.flower : '#fff1f2';
+        ctx.beginPath();
+        ctx.arc(d.x + bx, d.y - 49 + by, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+    else if (d.type === 'candelabra') {
+      // Standing Golden 3-Branch Wedding Candelabra
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 10, 18, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#eab308';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 7, 14, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#ca8a04';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y + 6);
+      ctx.lineTo(d.x, d.y - 26);
+      ctx.moveTo(d.x - 13, d.y - 20);
+      ctx.quadraticCurveTo(d.x, d.y - 10, d.x + 13, d.y - 20);
+      ctx.stroke();
+
+      // 3 Glowing Candles
+      [-13, 0, 13].forEach((cx, ci) => {
+        const cy = ci === 1 ? -28 : -22;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(d.x + cx - 2.5, d.y + cy - 10, 5, 10);
+        const fl = 1 + Math.sin(globalTick * 0.25 + ci) * 0.2;
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.ellipse(d.x + cx, d.y + cy - 14, 3.2 * fl, 5.2 * fl, 0, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+    else if (d.type === 'grandPiano') {
+      // 3D White Grand Piano
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.2)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 12, 30, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(d.x - 24, d.y + 4);
+      ctx.lineTo(d.x - 24, d.y - 16);
+      ctx.quadraticCurveTo(d.x + 6, d.y - 28, d.x + 24, d.y - 8);
+      ctx.quadraticCurveTo(d.x + 24, d.y + 8, d.x - 24, d.y + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Keyboard
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(d.x - 20, d.y - 2, 28, 7);
+      ctx.fillStyle = '#ffffff';
+      for (let k = 0; k < 6; k++) ctx.fillRect(d.x - 19 + k * 4.5, d.y - 1, 3.4, 5.5);
+    }
+    else if (d.type === 'goldenHarp') {
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 10, 20, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(d.x - 11, d.y + 8);
+      ctx.lineTo(d.x - 11, d.y - 26);
+      ctx.quadraticCurveTo(d.x + 6, d.y - 32, d.x + 14, d.y - 14);
+      ctx.lineTo(d.x - 11, d.y + 8);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 1.2;
+      for (let s = -7; s <= 7; s += 3.5) {
+        ctx.beginPath();
+        ctx.moveTo(d.x + s, d.y - 22 + Math.abs(s) * 0.4);
+        ctx.lineTo(d.x - 8 + (s + 7) * 0.4, d.y + 4);
+        ctx.stroke();
+      }
+    }
+    else if (d.type === 'giftTable') {
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 10, 26, 15, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff1f2';
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y, 24, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 3D Wrapped Wedding Gift Boxes with Ribbons
+      ctx.fillStyle = '#fb7185';
+      ctx.fillRect(d.x - 15, d.y - 14, 14, 14);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(d.x + 1, d.y - 19, 14, 18);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2.2;
+      ctx.strokeRect(d.x - 15, d.y - 14, 14, 14);
+      ctx.strokeRect(d.x + 1, d.y - 19, 14, 18);
+    }
+    else if (d.type === 'flowerStand') {
+      ctx.fillStyle = 'rgba(30, 14, 42, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 10, 22, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(d.x - 12, d.y + 8);
+      ctx.lineTo(d.x - 6, d.y - 16);
+      ctx.lineTo(d.x + 6, d.y - 16);
+      ctx.lineTo(d.x + 12, d.y + 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.arc(d.x, d.y - 24, 16, 0, Math.PI * 2);
+      ctx.fill();
+      const cols = ['#f43f5e', '#f472b6', '#facc15', '#fff1f2', '#c084fc'];
+      for (let k = 0; k < 6; k++) {
+        const a = (k * Math.PI * 2) / 6;
+        ctx.fillStyle = cols[k % cols.length];
+        ctx.beginPath();
+        ctx.arc(d.x + Math.cos(a) * 8, d.y - 24 + Math.sin(a) * 7, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawColumnGarlandLights() {
+    if (currentStage < 2) return;
+    const links = [[10, 14], [14, 11], [10, 12], [11, 13], [12, 15], [15, 13]];
+    links.forEach(([aIdx, bIdx], li) => {
+      const a = DECORATIONS[aIdx];
+      const b = DECORATIONS[bIdx];
+      const midX = (a.x + b.x) * 0.5;
+      const midY = (a.y + b.y) * 0.5 - 18;
+      ctx.strokeStyle = currentStage === 3 ? 'rgba(253, 224, 71, 0.6)' : 'rgba(253, 224, 71, 0.28)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y - 42);
+      ctx.quadraticCurveTo(midX, midY, b.x, b.y - 42);
+      ctx.stroke();
+
+      const bulbs = 7;
+      for (let k = 1; k < bulbs; k++) {
+        const t = k / bulbs;
+        const bx = (1 - t) * (1 - t) * a.x + 2 * (1 - t) * t * midX + t * t * b.x;
+        const by = (1 - t) * (1 - t) * (a.y - 42) + 2 * (1 - t) * t * midY + t * t * (b.y - 42);
+        const glow = 0.6 + 0.4 * Math.sin(globalTick * 0.14 + k + li);
+        ctx.fillStyle = currentStage === 3
+          ? (k % 2 === 0 ? `rgba(254, 240, 138, ${glow})` : `rgba(251, 113, 133, ${glow})`)
+          : `rgba(254, 249, 195, ${glow * 0.75})`;
+        ctx.beginPath();
+        ctx.arc(bx, by, currentStage === 3 ? 4.8 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+  }
+
+  // --- Compact Guests (0.82x scale so 2x Girl & 2x Bride tower clearly over them!) ---
+  function drawSingleGuest(g) {
+    const tempo = currentStage === 1 ? 0.08 : currentStage === 2 ? 0.15 : 0.24;
+    let hop = 0;
+    if (g.surpriseTimer > 0) {
+      hop = -Math.abs(Math.sin(g.surpriseTimer * 0.35)) * 8;
+    } else if (g.cheerTimer > 0 || currentStage === 3) {
+      hop = -Math.abs(Math.sin(globalTick * tempo + g.phase)) * 5;
+    }
+    const sway = Math.sin(globalTick * tempo + g.phase) * 1.6;
+
+    ctx.save();
+    ctx.translate(g.x + sway, g.y + hop);
+    ctx.scale(0.82, 0.82);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.14)';
+    ctx.beginPath();
+    ctx.ellipse(0, 13 - hop * 0.4, 10, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = g.outfit;
+    if (g.isDress) {
+      ctx.beginPath();
+      ctx.moveTo(-10, 12);
+      ctx.lineTo(10, 12);
+      ctx.lineTo(5.5, -3);
+      ctx.lineTo(-5.5, -3);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.roundRect(-7.5, -3, 15, 15, 4);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-2.5, -3);
+      ctx.lineTo(2.5, -3);
+      ctx.lineTo(0, 3);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    const armUp = (g.surpriseTimer > 0 || g.cheerTimer > 0 || currentStage >= 2)
+      ? -7 - Math.sin(globalTick * 0.3 + g.phase) * 4
+      : 2;
+    ctx.strokeStyle = g.skin;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-6.5, 1); ctx.lineTo(-12, armUp);
+    ctx.moveTo(6.5, 1); ctx.lineTo(12, armUp);
+    ctx.stroke();
+
+    ctx.fillStyle = g.skin;
+    ctx.beginPath();
+    ctx.arc(0, -10, 7.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = g.hair;
+    ctx.beginPath();
+    ctx.arc(0, -11.5, 8.1, Math.PI * 0.95, Math.PI * 2.05);
+    ctx.fill();
+
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.arc(-2.6, -10, 1.2, 0, Math.PI * 2);
+    ctx.arc(2.6, -10, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawPearls() {
+    for (let i = 0; i < pearls.length; i++) {
+      const p = pearls[i];
+      ctx.fillStyle = 'rgba(28, 16, 42, 0.25)';
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y + 2.5, p.r, p.r * 0.65, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const py = p.y - p.z;
+      ctx.fillStyle = p.tint;
+      ctx.beginPath();
+      ctx.arc(p.x, py, p.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.52)';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(p.x - p.r * 0.32, py - p.r * 0.32, p.r * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (((globalTick + i * 13) % 64) < 10 && p.z === 0) {
+        ctx.fillStyle = 'rgba(125, 211, 252, 0.95)';
+        drawStar(p.x + 3.5, py - 3.5, 4, 5, 1.5, globalTick * 0.1);
+        ctx.fill();
+      }
+    }
+  }
+
+  // --- 2X LARGE BRIDE with Unmistakable Tiered White Gown & Long Flowing Lace Veil (Fixes Defect 1!) ---
+  function drawBride() {
+    const pulse = 1 + Math.sin(globalTick * 0.1) * 0.06;
+    const veilWave = Math.sin(globalTick * 0.09) * 6;
+
+    // Radiant Heart Goal Sanctuary Carpet beneath Bride
+    ctx.save();
+    ctx.translate(bride.x, bride.y + 22);
+    const auraGrad = ctx.createRadialGradient(0, 0, 12, 0, 0, 68 * pulse);
+    auraGrad.addColorStop(0, 'rgba(251, 113, 133, 0.38)');
+    auraGrad.addColorStop(1, 'rgba(251, 113, 133, 0.05)');
+    ctx.fillStyle = auraGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 68 * pulse, 44 * pulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(244, 63, 94, 0.72)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([9, 7]);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 64 * pulse, 40 * pulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    const hop = bride.joyTimer > 0
+      ? -Math.abs(Math.sin(globalTick * 0.34)) * 16
+      : Math.sin(globalTick * 0.07) * 2.5;
+
+    ctx.save();
+    ctx.translate(bride.x, bride.y + hop);
+
+    // 1. Long Billowing Translucent White Bridal Veil (Back Layer)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.76)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -56);
+    ctx.bezierCurveTo(-48, -36, -64 + veilWave, 10, -54 + veilWave, 42);
+    ctx.quadraticCurveTo(0, 54, 54 + veilWave * 0.6, 42);
+    ctx.bezierCurveTo(64 + veilWave * 0.6, 10, 48, -36, 0, -56);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Lace Scallop Dots along Veil Edge
+    ctx.fillStyle = '#ffffff';
+    for (let vx = -46; vx <= 46; vx += 11) {
+      ctx.beginPath();
+      ctx.arc(vx + veilWave * 0.6, 43 + (1 - (vx / 50) * (vx / 50)) * 5, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Grand Voluminous White Ballgown Wedding Dress (2x Scale!)
+    const gownGrad = ctx.createLinearGradient(-44, -10, 44, 44);
+    gownGrad.addColorStop(0, '#ffffff');
+    gownGrad.addColorStop(0.65, '#fffcfd');
+    gownGrad.addColorStop(1, '#fce7f3');
+    ctx.fillStyle = gownGrad;
+    ctx.strokeStyle = '#f9a8d4';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-44, 42);
+    ctx.bezierCurveTo(-42, 10, -24, -4, -13, -10);
+    ctx.lineTo(13, -10);
+    ctx.bezierCurveTo(24, -4, 42, 10, 44, 42);
+    ctx.quadraticCurveTo(0, 52, -44, 42);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Tiered Ruffle Lace Folds on White Wedding Skirt
+    ctx.strokeStyle = '#fbcfe8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-33, 20);
+    ctx.quadraticCurveTo(0, 28, 33, 20);
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let sx = -36; sx <= 36; sx += 12) {
+      ctx.moveTo(sx - 6, 37);
+      ctx.arc(sx, 37, 6, Math.PI, 0);
+    }
+    ctx.stroke();
+
+    // Corset Bodice & Sweetheart Neckline
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#f472b6';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-13, -10);
+    ctx.lineTo(-15, -24);
+    ctx.quadraticCurveTo(-7, -28, 0, -23);
+    ctx.quadraticCurveTo(7, -28, 15, -24);
+    ctx.lineTo(13, -10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Bride Arms (Left arm waving warmly, Right arm holding Wedding Bouquet)
+    const wave = Math.sin(globalTick * 0.18) * 9;
+    ctx.strokeStyle = '#fde2c8';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-14, -20);
+    ctx.lineTo(-32, -34 + wave);
+    ctx.moveTo(14, -20);
+    ctx.lineTo(24, -4);
+    ctx.stroke();
+
+    // White Lace Gloves on Forearms
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(-23, -27 + wave * 0.5);
+    ctx.lineTo(-32, -34 + wave);
+    ctx.stroke();
+
+    // Lush Bridal Rose Bouquet
+    ctx.fillStyle = '#16a34a';
+    ctx.beginPath();
+    ctx.arc(24, -1, 13, 0, Math.PI * 2);
+    ctx.fill();
+    const bRoses = [[-5, -2, '#f43f5e'], [5, -2, '#fff1f2'], [0, -6, '#fb7185'], [-2, 4, '#fde047'], [5, 4, '#f43f5e']];
+    bRoses.forEach(([rx, ry, rc]) => {
+      ctx.fillStyle = rc;
+      ctx.beginPath();
+      ctx.arc(24 + rx, -1 + ry, 5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Head & Elegant Updo Hair
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.arc(0, -56, 12, 0, Math.PI * 2); // Top hair bun
+    ctx.fill();
+
+    ctx.fillStyle = '#fde2c8';
+    ctx.beginPath();
+    ctx.arc(0, -40, 17.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.arc(0, -43, 18.2, Math.PI * 0.9, Math.PI * 2.1);
+    ctx.fill();
+
+    // Sparkling Golden Diamond Bridal Tiara
+    ctx.fillStyle = '#facc15';
+    ctx.strokeStyle = '#ca8a04';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-13, -55);
+    ctx.lineTo(-8, -65);
+    ctx.lineTo(-2, -59);
+    ctx.lineTo(0, -69);
+    ctx.lineTo(2, -59);
+    ctx.lineTo(8, -65);
+    ctx.lineTo(13, -55);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Sheer Front Veil Trim Floating beside Cheeks
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+    ctx.beginPath();
+    ctx.moveTo(-17, -48);
+    ctx.quadraticCurveTo(-34, -22, -28 + veilWave * 0.4, 4);
+    ctx.lineTo(-16, -8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(17, -48);
+    ctx.quadraticCurveTo(34, -22, 28 + veilWave * 0.4, 4);
+    ctx.lineTo(16, -8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Expressive Happy Bridal Face
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.arc(-6, -40, 2.5, 0, Math.PI * 2);
+    ctx.arc(6, -40, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-5.2, -40.8, 0.9, 0, Math.PI * 2);
+    ctx.arc(6.8, -40.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(251, 113, 133, 0.45)';
+    ctx.beginPath();
+    ctx.arc(-10, -35.5, 4, 0, Math.PI * 2);
+    ctx.arc(10, -35.5, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#e11d48';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(0, -35, 5.2, 0.12, Math.PI - 0.12);
+    ctx.stroke();
+
+    // Floating Visual Callout Bubble (Ring + Heart, ZERO text!)
+    if (transitionTimer <= 0) {
+      const by = -94 + Math.sin(globalTick * 0.11) * 4;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = '#f43f5e';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.roundRect(-29, by - 19, 58, 36, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      drawRingIcon(-11, by, 0.78, girl.gemIdx, globalTick * 0.12);
+      drawHeartPath(13, by - 8, 9);
+      ctx.fillStyle = '#f43f5e';
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // --- 2X LARGE RING-BEARER GIRL & TRANSLUCENT PAST CLONES (Fixes Defect 1 & Adds Clone Layer!) ---
+  function drawGirlCharacter(ent, isClone) {
+    // 1. Subtle Translucent Path Preview Dots ahead of Past Clones
+    if (isClone && ent.path.length > 8) {
+      ctx.save();
+      ctx.fillStyle = ent.glow || ent.tint;
+      for (let step = 7; step <= 28; step += 7) {
+        const fIdx = (ent.cursor + step) % ent.path.length;
+        const fp = ent.path[fIdx];
+        ctx.globalAlpha = 0.24 * (1 - step / 35) * (ent.loopFade !== undefined ? ent.loopFade : 1);
+        ctx.beginPath();
+        ctx.arc(fp.x, fp.y + 22, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.save();
+    if (isClone) {
+      // Clear Semi-Transparent Ghost Alpha so Past Clones never confuse with Real Player!
+      ctx.globalAlpha = 0.50 * (ent.loopFade !== undefined ? ent.loopFade : 1);
+    }
+
+    ctx.translate(ent.x, ent.y);
+
+    // 2. Unmistakable Radiant Golden Halo Ring ONLY around Current Player Girl!
+    if (!isClone) {
+      const sPulse = 1 + Math.sin(globalTick * 0.14) * 0.08;
+
+      // Warm radial floor spotlight
+      const haloGrad = ctx.createRadialGradient(0, 22, 8, 0, 22, 58 * sPulse);
+      haloGrad.addColorStop(0, 'rgba(250, 204, 21, 0.55)');
+      haloGrad.addColorStop(0.65, 'rgba(250, 204, 21, 0.24)');
+      haloGrad.addColorStop(1, 'rgba(250, 204, 21, 0.0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 22, 58 * sPulse, 36 * sPulse, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Double Glowing Golden Rings
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 22, 48 * sPulse, 29 * sPulse, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(0, 22, 41 * sPulse, 24 * sPulse, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Orbiting Bright Stars on Golden Ring
+      for (let s = 0; s < 4; s++) {
+        const sa = globalTick * 0.065 + (s * Math.PI) / 2;
+        ctx.fillStyle = '#ffffff';
+        drawStar(Math.cos(sa) * 48 * sPulse, 22 + Math.sin(sa) * 29 * sPulse, 4, 6.5, 2.4, sa);
+        ctx.fill();
+      }
+    } else {
+      // Dashed Cyan/Pastel Time-Echo Ripple under Semi-Transparent Clone
+      ctx.strokeStyle = ent.glow || ent.tint;
+      ctx.lineWidth = 2.8;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.ellipse(0, 24, 28, 16, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const isSlipping = (!isClone && ent.slipTimer > 0) || (isClone && ent.slipSpin > 0);
+    if (isSlipping) {
+      ctx.rotate(-ent.facing * 0.50 + Math.sin(globalTick * 0.65) * 0.16);
+    }
+
+    // 3. Draw 2X Large Girl Body & Dress!
+    const legSwing = Math.sin(ent.walkPhase) * (isSlipping ? 15 : 9);
+
+    // Cute Mary-Jane Shoes
+    ctx.fillStyle = isClone ? '#64748b' : '#e11d48';
+    ctx.beginPath();
+    ctx.ellipse(-9 + legSwing, 28, 7.5, 5.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(9 - legSwing, 28, 7.5, 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fluffy Puff-Skirt Flower-Girl Dress (2x Stature!)
+    const dressGrad = ctx.createLinearGradient(0, -10, 0, 25);
+    if (isClone) {
+      dressGrad.addColorStop(0, '#e0f2fe');
+      dressGrad.addColorStop(1, ent.tint);
+    } else {
+      dressGrad.addColorStop(0, '#fda4af');
+      dressGrad.addColorStop(0.45, '#fb7185');
+      dressGrad.addColorStop(1, '#e11d48');
+    }
+    ctx.fillStyle = dressGrad;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-29, 24);
+    ctx.quadraticCurveTo(-24, 2, -13, -8);
+    ctx.lineTo(13, -8);
+    ctx.quadraticCurveTo(24, 2, 29, 24);
+    ctx.quadraticCurveTo(0, 31, -29, 24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Satin Waist Ribbon Bow
+    ctx.fillStyle = isClone ? '#ffffff' : '#fef08a';
+    ctx.fillRect(-14, 1, 28, 5);
+
+    // Big White Pearl Necklace around Neck (visually explains why bumping scatters pearls!)
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = 'rgba(244, 114, 182, 0.5)';
+    ctx.lineWidth = 1;
+    for (let pn = -10; pn <= 10; pn += 4) {
+      const py = -7 + Math.abs(pn) * 0.28;
+      ctx.beginPath();
+      ctx.arc(pn, py, 3.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Arms Raised High Holding the Giant Wedding Ring (or Flailing Comically on Slip!)
+    ctx.strokeStyle = isClone ? '#e0f2fe' : '#fde2c8';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (isSlipping) {
+      const flail = Math.sin(globalTick * 0.85) * 12;
+      ctx.moveTo(-13, -5); ctx.lineTo(-32, -22 + flail);
+      ctx.moveTo(13, -5); ctx.lineTo(32, -22 - flail);
+    } else {
+      ctx.moveTo(-12, -5); ctx.lineTo(-19, -36);
+      ctx.moveTo(12, -5); ctx.lineTo(19, -36);
+    }
+    ctx.stroke();
+
+    // Twin Bouncy Pigtails & Head (2x Stature!)
+    ctx.fillStyle = isClone ? '#38bdf8' : '#78350f';
+    ctx.beginPath();
+    ctx.arc(-20, -24, 9.5, 0, Math.PI * 2);
+    ctx.arc(20, -24, 9.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = isClone ? '#e0f2fe' : '#fde2c8';
+    ctx.beginPath();
+    ctx.arc(0, -24, 17, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = isClone ? '#0284c7' : '#78350f';
+    ctx.beginPath();
+    ctx.arc(0, -27, 17.6, Math.PI * 0.92, Math.PI * 2.08);
+    ctx.fill();
+
+    // Cute Hair Ribbons
+    ctx.fillStyle = isClone ? '#ffffff' : '#facc15';
+    ctx.beginPath();
+    ctx.arc(-15, -34, 5.5, 0, Math.PI * 2);
+    ctx.arc(15, -34, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Expressive Face
+    const lookX = ent.facing * 2.4;
+    if (isSlipping || ent.bumpTimer > 0 || ent.dizzyTimer > 0) {
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(-9, -26); ctx.lineTo(-3.5, -23); ctx.lineTo(-9, -20);
+      ctx.moveTo(9, -26); ctx.lineTo(3.5, -23); ctx.lineTo(9, -20);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.arc(-5.8 + lookX, -24, 2.7, 0, Math.PI * 2);
+      ctx.arc(5.8 + lookX, -24, 2.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-5 + lookX, -25, 1.0, 0, Math.PI * 2);
+      ctx.arc(6.6 + lookX, -25, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (!isClone) {
+      ctx.fillStyle = 'rgba(251, 113, 133, 0.45)';
+      ctx.beginPath();
+      ctx.arc(-10 + lookX * 0.5, -19, 3.8, 0, Math.PI * 2);
+      ctx.arc(10 + lookX * 0.5, -19, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = isClone ? '#0369a1' : '#e11d48';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    if (isSlipping) {
+      ctx.arc(0, -16, 4.2, 0, Math.PI * 2);
+    } else {
+      ctx.arc(lookX * 0.6, -18, 4.8, 0.12, Math.PI - 0.12);
+    }
+    ctx.stroke();
+
+    // 4. HUGE SPARKLING WEDDING RING HELD ABOVE PLAYER GIRL'S HEAD!
+    if (!isClone && transitionTimer <= 0) {
+      // Glowing Aura behind the Held Ring so it's 100% unmistakable!
+      const rGlow = ctx.createRadialGradient(0, -62, 4, 0, -62, 32);
+      rGlow.addColorStop(0, 'rgba(254, 240, 138, 0.92)');
+      rGlow.addColorStop(0.6, 'rgba(250, 204, 21, 0.35)');
+      rGlow.addColorStop(1, 'rgba(250, 204, 21, 0.0)');
+      ctx.fillStyle = rGlow;
+      ctx.beginPath();
+      ctx.arc(0, -62, 32, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawRingIcon(0, -60, 1.85, girl.gemIdx, globalTick * 0.16);
+    } else if (isClone) {
+      // Small ghostly outline ring on clones
+      drawRingIcon(0, -52, 0.85, 1, globalTick * 0.08);
+    }
+
+    // Dizzy Stars on Bump or Slip
+    if (isSlipping || ent.bumpTimer > 0 || ent.dizzyTimer > 0) {
+      for (let d = 0; d < 3; d++) {
+        const da = globalTick * 0.24 + (d * Math.PI * 2) / 3;
+        ctx.fillStyle = '#fde047';
+        drawStar(Math.cos(da) * 24, -44 + Math.sin(da) * 8, 5, 6.5, 2.8, da);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawStageAtmosphereOverlay() {
+    if (currentStage === 2) {
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.3, 100, W * 0.5, H * 0.5, 780);
+      grad.addColorStop(0, 'rgba(253, 224, 71, 0.09)');
+      grad.addColorStop(1, 'rgba(249, 115, 22, 0.08)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(ARENA.left, ARENA.top, ARENA.right - ARENA.left, ARENA.bottom - ARENA.top);
+    } else if (currentStage === 3) {
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.45, 120, W * 0.5, H * 0.5, 820);
+      grad.addColorStop(0, 'rgba(244, 114, 182, 0.08)');
+      grad.addColorStop(1, 'rgba(88, 28, 135, 0.16)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(ARENA.left, ARENA.top, ARENA.right - ARENA.left, ARENA.bottom - ARENA.top);
+    }
+
+    if (stageBannerTimer > 0) {
+      const alpha = Math.sin((stageBannerTimer / 110) * Math.PI) * 0.4;
+      ctx.strokeStyle = currentStage === 2
+        ? `rgba(250, 204, 21, ${alpha * 2})`
+        : `rgba(236, 72, 153, ${alpha * 2})`;
+      ctx.lineWidth = 10;
+      ctx.strokeRect(ARENA.left + 5, ARENA.top + 5, ARENA.right - ARENA.left - 10, ARENA.bottom - ARENA.top - 10);
+    }
+  }
+
+  // --- SLIM TOP RIBBON BAR: NO EMPTY CIRCLES! Grows smoothly as rings accumulate 1-by-1! (Fixes Defect 2!) ---
+  function drawTopSlimRibbon() {
+    // 1. Compact Speaker Icon Button (Top Left)
+    ctx.save();
+    ctx.translate(34, 27);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = Sound.muted ? '#94a3b8' : '#fde047';
+    ctx.beginPath();
+    ctx.moveTo(-8, -4);
+    ctx.lineTo(-3, -4);
+    ctx.lineTo(3, -9);
+    ctx.lineTo(3, 9);
+    ctx.lineTo(-3, 4);
+    ctx.lineTo(-8, 4);
+    ctx.closePath();
+    ctx.fill();
+
+    if (!Sound.muted) {
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(3.5, 0, 5, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(3.5, 0, 8.5, -0.75, 0.75);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#fb7185';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-9, -9);
+      ctx.lineTo(9, 9);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. Slim Velvet Ring Tray that expands cleanly as rings are delivered (ZERO empty dark circles!)
+    const count = deliveredRings.length;
+    let trayW = 58;
+    if (count > 0) {
+      const lastPos = getDeliveredRingPos(count - 1, count);
+      trayW = Math.min(980, Math.max(88, (lastPos.x - 68) + 34));
+    }
+
+    ctx.fillStyle = 'rgba(136, 19, 55, 0.88)';
+    ctx.strokeStyle = '#eab308';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(68, 7, trayW, 40, 20);
+    ctx.fill();
+    ctx.stroke();
+
+    // Small Bride-Heart Emblem at Left Tip of Ribbon
+    drawHeartPath(88, 19, 8);
+    ctx.fillStyle = '#fb7185';
+    ctx.fill();
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Render ONLY Actually Delivered Sparkling Rings One-by-One!
+    for (let i = 0; i < count; i++) {
+      const pos = getDeliveredRingPos(i, count);
+      const rObj = deliveredRings[i];
+      const age = globalTick - rObj.bornTick;
+      const popScale = age < 16 ? 1.38 - (age / 16) * 0.42 : 0.96;
+
+      // Soft golden pillow glow behind each earned ring
+      ctx.fillStyle = 'rgba(253, 224, 71, 0.20)';
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y + 1, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawRingIcon(pos.x, pos.y + 2, popScale, rObj.gemIdx, globalTick * 0.08 + i * 0.9);
+    }
+
+    // 3. Compact 3-Stage Progression Medallions (Top Right, ZERO text/numbers!)
+    const stageCenters = [1106, 1170, 1234];
+    ctx.strokeStyle = 'rgba(234, 179, 8, 0.45)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(stageCenters[0], 27);
+    ctx.lineTo(stageCenters[2], 27);
+    ctx.stroke();
+
+    stageCenters.forEach((cx, idx) => {
+      const stNum = idx + 1;
+      const active = currentStage >= stNum;
+      const isCurrent = currentStage === stNum;
+      const pulse = isCurrent ? 1 + Math.sin(globalTick * 0.14) * 0.08 : 1;
+
+      ctx.save();
+      ctx.translate(cx, 27);
+      ctx.scale(pulse, pulse);
+
+      ctx.fillStyle = active ? (stNum === 1 ? '#38bdf8' : stNum === 2 ? '#f59e0b' : '#ec4899') : '#332440';
+      ctx.strokeStyle = active ? '#fef08a' : '#645073';
+      ctx.lineWidth = isCurrent ? 3 : 1.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (stNum === 1) {
+        ctx.fillStyle = active ? '#ffffff' : '#7c688a';
+        for (let p = 0; p < 6; p++) {
+          const a = (p * Math.PI) / 3;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 5.2, Math.sin(a) * 5.2, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = active ? '#fde047' : '#584766';
+        ctx.beginPath();
+        ctx.arc(0, 0, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (stNum === 2) {
+        ctx.fillStyle = active ? '#ffffff' : '#7c688a';
+        [-7, 0, 7].forEach((ox, oi) => {
+          const oy = oi === 1 ? -2 : 2;
+          ctx.beginPath();
+          ctx.arc(ox, oy - 3, 2.8, 0, Math.PI * 2);
+          ctx.moveTo(ox - 4, oy + 5);
+          ctx.lineTo(ox + 4, oy + 5);
+          ctx.lineTo(ox, oy - 1);
+          ctx.closePath();
+          ctx.fill();
+        });
+      } else {
+        ctx.fillStyle = active ? '#fef08a' : '#7c688a';
+        ctx.beginPath();
+        ctx.moveTo(-9, 6);
+        ctx.lineTo(-11, -4);
+        ctx.lineTo(-4.5, 1);
+        ctx.lineTo(0, -8);
+        ctx.lineTo(4.5, 1);
+        ctx.lineTo(11, -4);
+        ctx.lineTo(9, 6);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    });
+  }
+
+  function drawOverheadCrystalChandeliers() {
+    // Subtle translucent crystal chandelier medallions at top of Wedding Hall so the room unmistakably reads as a grand hall!
+    const chandX = [320, 640, 960];
+    chandX.forEach((cx, ci) => {
+      ctx.save();
+      ctx.translate(cx, ARENA.top + 8);
+      const shimmer = 0.75 + 0.25 * Math.sin(globalTick * 0.1 + ci);
+
+      // Warm chandelier ceiling glow
+      const g = ctx.createRadialGradient(0, 6, 4, 0, 12, 68);
+      g.addColorStop(0, `rgba(254, 249, 195, ${0.34 * shimmer})`);
+      g.addColorStop(1, 'rgba(254, 249, 195, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 10, 68, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crystal Prism Swags
+      ctx.strokeStyle = 'rgba(253, 224, 71, 0.75)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-28, -12);
+      ctx.quadraticCurveTo(0, 10, 28, -12);
+      ctx.moveTo(-18, -12);
+      ctx.quadraticCurveTo(0, 18, 18, -12);
+      ctx.stroke();
+
+      for (let k = -24; k <= 24; k += 8) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(k, -2 + (1 - (k / 28) * (k / 28)) * 11, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawAnimatedHandTutorial() {
+    const showDelay = roundIndex === 0 ? 14 : 150;
+    if (transitionTimer > 0 || pointer.down || (hasStartedMoving && idleTicks < 180) || idleTicks < showDelay) {
+      return;
+    }
+
+    const cycle = (idleTicks - showDelay) % 110;
+    const t = Math.min(1, Math.max(0, (cycle - 12) / 72));
+    const ease = t * t * (3 - 2 * t);
+
+    const midX = (girl.x + bride.x) * 0.5 + (girl.y > 468 ? -95 : 95);
+    const midY = (girl.y + bride.y) * 0.5 + (girl.x < 640 ? -85 : 85);
+
+    ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
+    ctx.lineWidth = 4;
+    ctx.setLineDash([10, 10]);
+    ctx.beginPath();
+    ctx.moveTo(girl.x, girl.y);
+    ctx.quadraticCurveTo(midX, midY, bride.x, bride.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const hx = (1 - ease) * (1 - ease) * girl.x + 2 * (1 - ease) * ease * midX + ease * ease * bride.x;
+    const hy = (1 - ease) * (1 - ease) * girl.y + 2 * (1 - ease) * ease * midY + ease * ease * bride.y;
+
+    const alpha = cycle < 10 ? cycle / 10 : cycle > 92 ? (110 - cycle) / 18 : 1;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, alpha);
+    ctx.translate(hx, hy);
+
+    ctx.strokeStyle = '#fb7185';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 18 + Math.sin(cycle * 0.2) * 4, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.translate(8, 12);
+    ctx.rotate(-0.35);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.roundRect(-8, -4, 20, 22, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.roundRect(-7, -18, 8, 18, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    if (pointer.down && transitionTimer <= 0) {
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.6)';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ctx.moveTo(girl.x, girl.y + 14);
+      ctx.lineTo(pointer.x, pointer.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.48)';
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, 15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    shockwaves.forEach((sw) => {
+      const a = sw.life / sw.maxLife;
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = sw.isChain ? 5.5 : 3.8;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (sw.isChain) {
+        ctx.strokeStyle = '#f472b6';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(sw.x, sw.y, sw.r * 0.68, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+
+    if (cloneBirthAnim) {
+      const prog = 1 - cloneBirthAnim.life / cloneBirthAnim.maxLife;
+      ctx.save();
+      ctx.globalAlpha = 1 - prog;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(cloneBirthAnim.x, cloneBirthAnim.y, 20 + prog * 62, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    particles.forEach((pt) => {
+      const a = Math.min(1, pt.life / 20);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.fillStyle = pt.color;
+      if (pt.kind === 'star') {
+        drawStar(pt.x, pt.y, 4, pt.size * 1.4, pt.size * 0.5, pt.life * 0.15);
+        ctx.fill();
+      } else if (pt.kind === 'heart') {
+        drawHeartPath(pt.x, pt.y, pt.size);
+        ctx.fill();
+      } else if (pt.kind === 'confetti') {
+        ctx.translate(pt.x, pt.y);
+        ctx.rotate(pt.life * 0.14);
+        ctx.fillRect(-pt.size * 0.7, -pt.size * 0.4, pt.size * 1.4, pt.size * 0.8);
+      } else {
+        ctx.beginPath();
+        ctx.ellipse(pt.x, pt.y, pt.size, pt.size * 0.65, pt.life * 0.08, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    if (flyingRing) {
+      const p = flyingRing.t / flyingRing.dur;
+      const ease = 1 - Math.pow(1 - p, 3);
+      const rx = flyingRing.startX + (flyingRing.targetX - flyingRing.startX) * ease;
+      const ry = flyingRing.startY + (flyingRing.targetY - flyingRing.startY) * ease - Math.sin(p * Math.PI) * 125;
+      const sc = 1.45 + Math.sin(p * Math.PI) * 0.65 - p * 0.45;
+      drawRingIcon(rx, ry, sc, flyingRing.gemIdx, globalTick * 0.3);
+    }
+  }
+
+  function render() {
+    ctx.drawImage(bgCanvas, 0, 0);
+    drawStageAtmosphereOverlay();
+    drawPearls();
+    drawColumnGarlandLights();
+
+    // Unified Y-Depth Sorting across ALL 3D Tables, Guests, Clones, Bride & Girl for true 3D Hall Perspective!
+    const sceneObjects = [];
+    for (let i = 0; i < DECORATIONS.length; i++) {
+      sceneObjects.push({ y: DECORATIONS[i].y, kind: 'decor', obj: DECORATIONS[i] });
+    }
+    for (let i = 0; i < GUESTS.length; i++) {
+      sceneObjects.push({ y: GUESTS[i].y, kind: 'guest', obj: GUESTS[i] });
+    }
+    for (let i = 0; i < clones.length; i++) {
+      sceneObjects.push({ y: clones[i].y + 18, kind: 'clone', obj: clones[i] });
+    }
+    sceneObjects.push({ y: bride.y + 24, kind: 'bride' });
+    sceneObjects.push({ y: girl.y + 20, kind: 'girl' });
+
+    sceneObjects.sort((a, b) => a.y - b.y);
+
+    for (let i = 0; i < sceneObjects.length; i++) {
+      const item = sceneObjects[i];
+      if (item.kind === 'decor') drawSingleDecor3D(item.obj);
+      else if (item.kind === 'guest') drawSingleGuest(item.obj);
+      else if (item.kind === 'clone') drawGirlCharacter(item.obj, true);
+      else if (item.kind === 'bride') drawBride();
+      else drawGirlCharacter(girl, false);
+    }
+
+    drawOverheadCrystalChandeliers();
+    drawAnimatedHandTutorial();
+    drawTopSlimRibbon();
+    drawEffects();
+  }
+
+  // Fixed 60Hz timestep with clamped non-negative dt for deterministic replay on 60Hz & 120Hz iPad displays
+  let lastTime = performance.now();
+  let accumulator = 0;
+  const STEP = 1000 / 60;
+
+  function loop(now) {
+    const dt = Math.min(100, Math.max(0, now - lastTime));
+    lastTime = now;
+    accumulator += dt;
+    while (accumulator >= STEP) {
+      update();
+      accumulator -= STEP;
+    }
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
